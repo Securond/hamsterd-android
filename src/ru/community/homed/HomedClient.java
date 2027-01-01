@@ -83,9 +83,13 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     private String cookie;
 
     private final Set<String> wanted = new LinkedHashSet<>();
-    private final ExecutorService outbox = Executors.newSingleThreadExecutor();
+    private volatile ExecutorService outbox = Executors.newSingleThreadExecutor();
     private volatile WsClient ws;
+    private volatile WsClient connecting;
     private volatile boolean running;
+    private volatile boolean everStopped;
+    private boolean loginTransient;
+    private final android.os.Handler mainH = new android.os.Handler(android.os.Looper.getMainLooper());
     private volatile Thread worker;
     private volatile Thread pinger;
     private volatile int state = ST_DISCONNECTED;
@@ -125,9 +129,10 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     }
 
     public void start() {
-        if (running) return;
+        if (running || everStopped) return;
         running = true;
         active = this;
+        if (outbox.isShutdown()) outbox = Executors.newSingleThreadExecutor();
         wanted.clear();
         wanted.add("service/#");
         wanted.add("status/web");
@@ -142,8 +147,13 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     public void stop() {
         running = false;
         if (active == this) active = null;
+        everStopped = true;
+        WsClient c = connecting;
+        if (c != null) c.close();
         WsClient w = ws;
         if (w != null) w.close();
+        // клиент одноразовый (на переподключение создаётся новый) — поток outbox больше не нужен
+        outbox.shutdownNow();
     }
 
     private void setState(int st, String info) {
@@ -154,12 +164,14 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     private void loop() {
         long backoff = 1000;
         while (running) {
+            long connectedAt = 0;
             try {
                 setState(ST_CONNECTING, "подключение…");
                 connectWs();
-                model.resetForConnect();
+                connectedAt = System.currentTimeMillis();
+                mainH.post(model::resetForConnect);
+                if (!running) break;
                 setState(ST_CONNECTED, null);
-                backoff = 1000;
                 resubscribeAll();
                 sendPushToken(settings.fcmToken());
                 publish("push/ping", new JSONObject());
@@ -178,6 +190,8 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
                 if (w != null) w.close();
             }
             if (!running) break;
+            // держим задержку, если соединение прожило меньше 30 с (иначе при «connect-close»-цикле 1 с)
+            if (connectedAt > 0 && System.currentTimeMillis() - connectedAt > 30000) backoff = 1000;
             try { Thread.sleep(backoff); } catch (InterruptedException ignored) { }
             backoff = Math.min(backoff * 2, 15000);
         }
@@ -188,20 +202,33 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
         if (host.isEmpty()) throw new AuthException("Не указан адрес сервера");
         for (int attempt = 0; attempt < 2; attempt++) {
             WsClient w = new WsClient(host, port, tls, cookie, this, path);
+            connecting = w;
             try {
                 w.connect();
+                connecting = null;
+                if (!running) { w.close(); throw new IOException("остановлено"); }
                 ws = w;
                 return;
             } catch (WsClient.HandshakeException he) {
+                connecting = null;
                 w.close();
+                int st = he.status;
+                boolean authLike = st == 0 || st == 101 || st == 200 || st == 301 || st == 302 || st == 303
+                        || st == 307 || st == 308 || st == 401 || st == 403;
+                if (!authLike) throw new IOException("HTTP " + st + " (сервер временно недоступен)");
                 if (attempt == 0 && user != null && !user.isEmpty()) {
+                    loginTransient = false;
                     String lerr = login();
-                    if (lerr != null) throw new AuthException(lerr);
+                    if (lerr != null) {
+                        if (loginTransient) throw new IOException(lerr);
+                        throw new AuthException(lerr);
+                    }
                     continue;
                 }
                 if (user == null || user.isEmpty()) throw new AuthException("Требуется вход (логин/пароль)");
                 throw new AuthException(handshakeMessage(he));
             } catch (IOException ioe) {
+                connecting = null;
                 w.close();
                 throw ioe;
             }
@@ -261,6 +288,7 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
             }
             return "Не удалось войти в HOMEd (HTTP " + http + ")";
         } catch (Exception e) {
+            loginTransient = true;
             return "Ошибка сети при входе: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
         } finally {
             if (c != null) c.disconnect();
@@ -298,10 +326,22 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
         for (String t : wanted) sendSubscribe(t);
     }
 
+    /** Поставить задачу в outbox безопасно: после stop() исполнитель остановлен, execute() дал бы RejectedExecutionException. */
+    private boolean enqueue(Runnable task) {
+        ExecutorService ex = outbox;
+        if (!running || ex.isShutdown()) return false;
+        try {
+            ex.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            return false;
+        }
+    }
+
     private void sendSubscribe(final String topic) {
         final WsClient w = ws;
         if (w == null) return;
-        outbox.execute(() -> {
+        enqueue(() -> {
             try {
                 Log.d("HOMEd", "subscribe " + topic);
                 JSONObject j = new JSONObject();
@@ -377,8 +417,12 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
                 if (rl != null && msg instanceof JSONObject) rl.onRecorderData((JSONObject) msg);
                 return;
             }
-            model.apply(topic, msg);
-            listener.onModelUpdate();
+            final String tt = topic;
+            final Object mm = msg;
+            mainH.post(() -> {
+                try { model.apply(tt, mm); } catch (Throwable t) { Log.d("HOMEd", "model.apply error: " + t); }
+                listener.onModelUpdate();
+            });
         } catch (JSONException e) {
             Log.d("HOMEd", "ws json error: " + e.getMessage() + " head=" + message.substring(0, Math.min(120, message.length())));
         }
@@ -402,7 +446,7 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     public void publishAny(final String topic, final Object message) {
         final WsClient w = ws;
         if (w == null) return;
-        outbox.execute(() -> {
+        enqueue(() -> {
             try {
                 JSONObject j = new JSONObject();
                 j.put("action", "publish");
@@ -419,7 +463,7 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     public void publish(final String topic, final JSONObject message) {
         final WsClient w = ws;
         if (w == null) { Log.d("HOMEd", "publish: no ws"); return; }
-        outbox.execute(() -> {
+        enqueue(() -> {
             try {
                 JSONObject j = new JSONObject();
                 j.put("action", "publish");

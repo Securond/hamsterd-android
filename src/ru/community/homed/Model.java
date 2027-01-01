@@ -508,7 +508,8 @@ public class Model {
                 break;
             }
             default:
-                list.add(expose);
+                // свойство с суффиксом (temperature_1): берём мета-имя, суффикс дописывается ниже один раз
+                list.add(metaName == null || metaName.isEmpty() ? expose : metaName);
                 break;
         }
         if (metaId != null) {

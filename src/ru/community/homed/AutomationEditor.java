@@ -544,13 +544,13 @@ public class AutomationEditor {
 
     private void moveItem(int kind, int from, int to) {
         JSONArray a = kind == 0 ? triggers : kind == 1 ? conditions : actions;
-        if (to < 0 || to >= a.length()) return;
+        int n = a.length();
+        if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
+        java.util.List<Object> l = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) if (i != from) l.add(a.opt(i));
+        l.add(to, a.opt(from));
         JSONArray out = new JSONArray();
-        for (int i = 0; i < a.length(); i++) {
-            if (i == from) continue;
-            if (i == to) { out.put(a.opt(from)); out.put(a.opt(i)); }
-            else out.put(a.opt(i));
-        }
+        for (Object o : l) out.put(o);
         if (kind == 0) triggers = out; else if (kind == 1) conditions = out; else actions = out;
         expIdx = to;
     }
@@ -566,7 +566,7 @@ public class AutomationEditor {
                 addTriggerExtras(f, it);
                 break;
             case "time":
-                valueField(f, it, "time", "Время (ЧЧ:ММ, sunrise, sunset - 10)", true);
+                valueField(f, it, "time", "Время (ЧЧ:ММ, sunrise, sunset - 10)", false);
                 break;
             case "interval":
                 valueField(f, it, "interval", "Интервал, секунд", true);
@@ -756,7 +756,8 @@ public class AutomationEditor {
                 String v = s.toString().trim();
                 try {
                     if (v.isEmpty()) it.remove(key);
-                    else it.put(key, jsonVal(v));
+                    else if (numeric || "value".equals(key)) it.put(key, jsonVal(v));
+                    else it.put(key, v);   // текстовые поля (топики, имена, сообщения) не превращаем в числа («001»)
                 } catch (Exception ignored) { }
                 markDirty();
             }

@@ -11,11 +11,13 @@
 """
 import json
 import os
+import queue
 import random
 import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +35,7 @@ DEFAULTS = {
     "topic_notify": "homed/push/notify",
     "topic_agent": "homed/push/agent",
     "topic_last_register": "homed/push/last_register",
+    "topic_ping": "homed/push/ping",
     "keepalive": 60,
 }
 VERSION = "1.1"
@@ -69,6 +72,18 @@ def load_cfg():
 
 # ---------------- HTTPS ----------------
 
+_CTX_CACHE = [None]
+
+
+def _ssl_ctx(cfg):
+    if _CTX_CACHE[0] is None:
+        ca = cfg.get("ca_file")
+        if ca and os.path.exists(ca):
+            _CTX_CACHE[0] = ssl.create_default_context(cafile=ca)
+        else:
+            _CTX_CACHE[0] = ssl.create_default_context()
+    return _CTX_CACHE[0]
+
 def http_post(cfg, path, payload, timeout=15):
     """POST JSON на VPS. Возвращает (code, body-text) либо (0, error)."""
     url = cfg["api_base"].rstrip("/") + path
@@ -79,12 +94,9 @@ def http_post(cfg, path, payload, timeout=15):
         "User-Agent": "homed-push-agent/1.0",
     })
     last = None
+    ctx = _ssl_ctx(cfg)
     for attempt in range(3):
         try:
-            ctx = ssl.create_default_context()
-            ca = cfg.get("ca_file") or "/etc/ssl/certs/ca-certificates.crt"
-            if cfg.get("ca_file") and os.path.exists(ca):
-                ctx = ssl.create_default_context(cafile=ca)
             try:
                 with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                     return r.status, r.read(2048).decode("utf-8", "replace")
@@ -100,12 +112,14 @@ def http_post(cfg, path, payload, timeout=15):
                 pass
             if e.code in (429, 500, 502, 503, 504):
                 last = "HTTP %d" % e.code
-                time.sleep(1 + attempt * 2)
+                if attempt < 2:
+                    time.sleep(1 + attempt * 2)
                 continue
             return e.code, body
         except Exception as e:
             last = str(e)[:160]
-            time.sleep(1 + attempt * 2)
+            if attempt < 2:
+                time.sleep(1 + attempt * 2)
             continue
     return 0, last or "error"
 
@@ -140,6 +154,7 @@ class Mqtt:
         self.sock = None
         self.buf = b""
         self.last_tx = 0
+        self.pending = []
 
     def connect(self):
         s = socket.create_connection((self.host, self.port), timeout=10)
@@ -170,17 +185,21 @@ class Mqtt:
         return out
 
     def _read_packet(self):
-        head = self._read_exact(1)[0]
-        mult, length = 1, 0
-        while True:
-            b = self._read_exact(1)[0]
-            length += (b & 0x7F) * mult
-            if not (b & 0x80):
-                break
-            mult *= 128
-            if mult > 128 ** 3:
-                raise RuntimeError("MQTT: плохой remaining length")
-        data = self._read_exact(length) if length else b""
+        head = self._read_exact(1)[0]   # таймаут ожидания нового пакета — это нормальный idle
+        try:
+            mult, length = 1, 0
+            while True:
+                b = self._read_exact(1)[0]
+                length += (b & 0x7F) * mult
+                if not (b & 0x80):
+                    break
+                mult *= 128
+                if mult > 128 ** 3:
+                    raise RuntimeError("MQTT: плохой remaining length")
+            data = self._read_exact(length) if length else b""
+        except socket.timeout:
+            # таймаут посреди пакета: состояние разбора потеряно — только переподключение
+            raise ConnectionError("MQTT: таймаут посреди пакета")
         return head >> 4, data
 
     def subscribe(self, topics, packet_id=1):
@@ -189,13 +208,15 @@ class Mqtt:
         payload = vh + body
         self.sock.sendall(bytes([0x82]) + _enc_len(len(payload)) + payload)
         self.last_tx = time.time()
-        # ждём SUBACK (тип 9), пропуская прочие пакеты
+        # ждём SUBACK (тип 9); пришедшие до него PUBLISH складываем в очередь
         while True:
             typ, data = self._read_packet()
             if typ == 9:
+                if len(data) < 3 or any(x == 0x80 for x in data[2:]):
+                    raise RuntimeError("MQTT: брокер отклонил подписку (SUBACK %r)" % (data,))
                 return data
             if typ == 3:
-                self._handle_publish(data)
+                self.pending.append(self._handle_publish(data))
 
     def ping(self):
         self.sock.sendall(bytes([0xC0, 0x00]))
@@ -219,6 +240,10 @@ class Mqtt:
 
     def poll(self, timeout, on_message):
         """Читать пакеты до timeout секунд; вернуть по одному сообщению или None."""
+        if self.pending:
+            topic, payload = self.pending.pop(0)
+            on_message(topic, payload)
+            return True
         self.sock.settimeout(timeout)
         try:
             typ, data = self._read_packet()
@@ -234,18 +259,62 @@ class Mqtt:
         return True
 
     def close(self):
+        s = self.sock
+        self.sock = None
+        if s is None:
+            return
         try:
-            if self.sock:
-                self.sock.sendall(bytes([0xE0, 0x00]))  # DISCONNECT
-                self.sock.close()
+            s.sendall(bytes([0xE0, 0x00]))  # DISCONNECT
         except Exception:
             pass
-        self.sock = None
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 # ---------------- основная логика ----------------
 
-def handle(cfg, mqtt, topic, payload):
+class Poster(threading.Thread):
+    """Фоновый HTTP-отправитель: MQTT-цикл не блокируется ретраями релея."""
+
+    def __init__(self, cfg):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.q = queue.Queue(maxsize=64)
+        self.results = queue.Queue()
+
+    def submit(self, kind, path, payload, meta=None):
+        try:
+            self.q.put_nowait((kind, path, payload, meta or {}))
+            return True
+        except queue.Full:
+            log("очередь HTTP полна — %s отброшен" % kind)
+            return False
+
+    def run(self):
+        while True:
+            kind, path, payload, meta = self.q.get()
+            try:
+                code, text = http_post(self.cfg, path, payload)
+            except Exception as e:
+                code, text = 0, str(e)[:160]
+            log("%s -> %s %s" % (kind, code, text[:160]))
+            if kind == "register" and code == 200:
+                self.results.put(("last_register", json.dumps({
+                    "ok": True,
+                    "ts": int(time.time()),
+                    "device": payload.get("device", ""),
+                    "install_id": self.cfg.get("install_id", ""),
+                }, ensure_ascii=False)))
+
+
+def handle(cfg, poster, topic, payload):
+    """Обработать MQTT-сообщение; вернуть действие для главного цикла ('status' или None)."""
+    topic_ping = cfg.get("topic_ping") or "homed/push/ping"
+    if topic == topic_ping:
+        return "status"
     try:
         obj = json.loads(payload.decode("utf-8", "replace")) if payload else {}
     except Exception:
@@ -253,14 +322,6 @@ def handle(cfg, mqtt, topic, payload):
         return
     if not isinstance(obj, dict):
         log("не объект в %s" % topic)
-        return
-    if topic == cfg.get("topic_ping", "homed/push/ping"):
-        try:
-            mqtt.publish(cfg.get("topic_agent", "homed/push/agent"), json.dumps({
-                "online": True, "ts": int(time.time()), "version": VERSION,
-                "install_id": cfg.get("install_id", "")}), retain=True)
-        except Exception:
-            pass
         return
     if topic == cfg["topic_register"]:
         token = obj.get("token")
@@ -272,18 +333,7 @@ def handle(cfg, mqtt, topic, payload):
             "token": token,
             "device": str(obj.get("device") or obj.get("name") or "")[:64],
         }
-        code, text = http_post(cfg, "/v1/register", body)
-        log("register -> %s %s" % (code, text[:160]))
-        if code == 200:
-            try:
-                mqtt.publish(cfg["topic_last_register"], json.dumps({
-                    "ok": True,
-                    "ts": int(time.time()),
-                    "device": body["device"],
-                    "install_id": cfg.get("install_id", ""),
-                }, ensure_ascii=False), retain=True)
-            except Exception as e:
-                log("publish last_register error: %s" % str(e)[:120])
+        poster.submit("register", "/v1/register", body)
     elif topic == cfg["topic_notify"]:
         body = {
             "title": str(obj.get("title") or "HOMEd")[:200],
@@ -291,28 +341,37 @@ def handle(cfg, mqtt, topic, payload):
         }
         if isinstance(obj.get("data"), dict):
             body["data"] = {str(k): str(v)[:200] for k, v in obj["data"].items()}
-        code, text = http_post(cfg, "/v1/notify", body)
-        log("notify -> %s %s" % (code, text[:160]))
+        poster.submit("notify", "/v1/notify", body)
     else:
         log("игнор топика %s" % topic)
 
 
 def run():
     cfg = load_cfg()
+    poster = Poster(cfg)
+    poster.start()
     backoff = 2
     while True:
         m = Mqtt(cfg["mqtt_host"], int(cfg["mqtt_port"]), int(cfg["keepalive"]),
                  will_topic=cfg.get("topic_agent"), will_payload='{"online":false}')
         try:
             m.connect()
-            m.subscribe([cfg["topic_register"], cfg["topic_notify"], cfg.get("topic_ping", "homed/push/ping")])
-            try:
-                m.publish(cfg.get("topic_agent", "homed/push/agent"), json.dumps({
+
+            def status_payload():
+                return json.dumps({
                     "online": True,
                     "ts": int(time.time()),
                     "version": VERSION,
                     "install_id": cfg.get("install_id", ""),
-                }), retain=True)
+                })
+
+            def pub_status():
+                m.publish(cfg.get("topic_agent", "homed/push/agent"), status_payload(), retain=True)
+
+            topics = [cfg["topic_register"], cfg["topic_notify"], cfg.get("topic_ping") or "homed/push/ping"]
+            m.subscribe(topics)
+            try:
+                pub_status()
             except Exception as e:
                 log("publish agent status error: %s" % str(e)[:120])
             log("подключён к MQTT %s:%s, слушаю %s, %s" % (
@@ -320,16 +379,27 @@ def run():
             backoff = 2
             last_status = 0.0
             while True:
-                r = m.poll(1.0, lambda t, p, mm=m: handle(cfg, mm, t, p))
-                if time.time() - last_status >= 30:
+                want_status = [False]
+
+                def on_msg(t, p, mm=m, ws=want_status):
+                    if handle(cfg, poster, t, p) == "status":
+                        ws[0] = True
+
+                m.poll(1.0, on_msg)
+                while True:
+                    try:
+                        kind, payload_text = poster.results.get_nowait()
+                    except queue.Empty:
+                        break
+                    if kind == "last_register":
+                        try:
+                            m.publish(cfg["topic_last_register"], payload_text, retain=True)
+                        except Exception as e:
+                            log("publish last_register error: %s" % str(e)[:120])
+                if want_status[0] or time.time() - last_status >= 30:
                     last_status = time.time()
                     try:
-                        m.publish(cfg.get("topic_agent", "homed/push/agent"), json.dumps({
-                            "online": True,
-                            "ts": int(time.time()),
-                            "version": VERSION,
-                            "install_id": cfg.get("install_id", ""),
-                        }), retain=True)
+                        pub_status()
                     except Exception:
                         pass
                 if time.time() - m.last_tx > max(10, int(cfg["keepalive"]) // 2):

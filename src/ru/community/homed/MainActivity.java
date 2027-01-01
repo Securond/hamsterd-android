@@ -15,7 +15,7 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     public static final String EXTRA_PUSH_TITLE = "homed_push_title";
     public static final String EXTRA_PUSH_BODY = "homed_push_body";
 
-    private static WeakReference<MainActivity> foreground = new WeakReference<>(null);
+    private static volatile WeakReference<MainActivity> foreground = new WeakReference<>(null);
 
     private Settings settings;
     private HomedClient client;
@@ -78,11 +78,11 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     /** Пуш пришёл, пока приложение открыто: сразу показать плашку (без тапа по уведомлению). */
     public static void deliverPushToForeground(String title, String body) {
         final MainActivity a = foreground.get();
-        if (a == null || a.isFinishing()) return;
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
         if (body == null || body.trim().isEmpty()) return;
         final String t = (title == null || title.trim().isEmpty()) ? "HAMSTERd" : title;
         a.ui.post(() -> {
-            if (!a.isFinishing()) a.showPushBanner(t, body);
+            if (!a.isFinishing() && !a.isDestroyed() && foreground.get() == a) a.showPushBanner(t, body);
         });
     }
 
@@ -91,9 +91,14 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         if (it == null) return;
         try {
             android.os.Bundle dex = it.getExtras();
-            StringBuilder db = new StringBuilder();
-            if (dex != null) for (String dk : dex.keySet()) db.append(dk).append('=').append(String.valueOf(dex.get(dk)).length()).append(';');
-            HomedApp.sendDiag(this, "tap", "action=" + it.getAction() + " flags=" + it.getFlags() + " extras=" + db);
+            boolean hasPush = dex != null && (dex.containsKey(EXTRA_PUSH_TITLE) || dex.containsKey(EXTRA_PUSH_BODY)
+                    || dex.containsKey("gcm.n.title") || dex.containsKey("gcm.n.body")
+                    || dex.containsKey("google.message_id") || dex.containsKey("title") || dex.containsKey("body"));
+            if (hasPush) {
+                StringBuilder db = new StringBuilder();
+                for (String dk : dex.keySet()) db.append(dk).append('=').append(String.valueOf(dex.get(dk)).length()).append(';');
+                HomedApp.sendDiag(this, "tap", "action=" + it.getAction() + " flags=" + it.getFlags() + " extras=" + db);
+            }
         } catch (Throwable ignored) { }
         try {
             String title = strExtra(it, EXTRA_PUSH_TITLE);
@@ -115,6 +120,9 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
             it.removeExtra(EXTRA_PUSH_BODY);
             it.removeExtra("gcm.n.title");
             it.removeExtra("gcm.n.body");
+            it.removeExtra("title");
+            it.removeExtra("body");
+            it.removeExtra("message");
             showPushBanner(title, body);
         } catch (Throwable ignored) { }
     }
@@ -295,7 +303,8 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
 
     @Override
     protected void onDestroy() {
-        if (client != null) client.stop();
+        if (client != null) { client.stop(); client = null; }
+        if (ui != null) ui.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
@@ -321,13 +330,13 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         final HomedClient[] h = new HomedClient[1];
         h[0] = new HomedClient(settings, new HomedClient.Listener() {
             @Override public void onConnectionState(int state, String info) {
-                if (client == h[0]) MainActivity.this.onConnectionState(state, info);
+                MainActivity.this.onClientConnectedState(h[0], state, info);
             }
             @Override public void onModelUpdate() {
-                if (client == h[0]) MainActivity.this.onModelUpdate();
+                MainActivity.this.onClientModelUpdate(h[0]);
             }
             @Override public void onServerEvent(String topic, org.json.JSONObject msg) {
-                if (client == h[0]) MainActivity.this.onServerEvent(topic, msg);
+                MainActivity.this.onClientServerEvent(h[0], topic, msg);
             }
         });
         return h[0];
@@ -375,11 +384,31 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         client.start();
     }
 
-    // ---------- HomedClient.Listener ----------
+    // ---------- события клиента: источник проверяем уже внутри ui.post ----------
 
-    @Override
-    public void onConnectionState(int state, String info) {
+    private void onClientConnectedState(final HomedClient src, final int state, final String info) {
         ui.post(() -> {
+            if (client != src) return;
+            handleConnectionState(state, info);
+        });
+    }
+
+    private void onClientModelUpdate(final HomedClient src) {
+        ui.post(() -> {
+            if (client != src) return;
+            scheduleRefresh();
+        });
+    }
+
+    private void onClientServerEvent(final HomedClient src, final String topic, final org.json.JSONObject msg) {
+        ui.post(() -> {
+            if (client != src || mainView == null) return;
+            mainView.showServerEvent(msg);
+        });
+    }
+
+    private void handleConnectionState(int state, String info) {
+        {
             if (connectingFromForm) {
                 if (state == HomedClient.ST_CONNECTED) { promoteToMain(); return; }
                 if (state == HomedClient.ST_AUTH_FAILED) {
@@ -404,17 +433,22 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
                 mainView.setConnectionState(state, info);
                 mainView.refresh(false);
             }
-        });
+        }
+    }
+
+    @Override
+    public void onConnectionState(int state, String info) {
+        handleConnectionState(state, info);
     }
 
     @Override
     public void onServerEvent(String topic, org.json.JSONObject msg) {
-        ui.post(() -> { if (mainView != null) mainView.showServerEvent(msg); });
+        if (mainView != null) mainView.showServerEvent(msg);
     }
 
     @Override
     public void onModelUpdate() {
-        ui.post(this::scheduleRefresh);
+        scheduleRefresh();
     }
 
     private void scheduleRefresh() {

@@ -74,6 +74,13 @@ public class WsClient {
         if (tls) {
             try {
                 javax.net.ssl.SSLSocket ssl = (javax.net.ssl.SSLSocket) s;
+                // Проверка имени хоста по сертификату (CN/SAN): без этого сертификат на чужой домен
+                // проходил проверку цепочки, а пароль/cookie уходили бы не тому серверу.
+                try {
+                    javax.net.ssl.SSLParameters sp = ssl.getSSLParameters();
+                    sp.setEndpointIdentificationAlgorithm("HTTPS");
+                    ssl.setSSLParameters(sp);
+                } catch (Throwable ignored) { }
                 try {
                     // SNI: без него reverse proxy / CDN с несколькими доменами может отдать чужой сертификат или отклонить
                     javax.net.ssl.SSLParameters sp = ssl.getSSLParameters();
@@ -83,7 +90,14 @@ public class WsClient {
                 ssl.startHandshake();
             } catch (IOException he) {
                 try { s.close(); } catch (IOException ignored) { }
-                throw new IOException("TLS: " + (he.getMessage() == null ? "handshake failed" : he.getMessage()));
+                String m = he.getMessage();
+                if (he instanceof javax.net.ssl.SSLHandshakeException
+                        || he instanceof javax.net.ssl.SSLPeerUnverifiedException
+                        || (m != null && m.contains("No subject alternative"))) {
+                    throw new IOException("TLS: сертификат сервера не доверен или не соответствует адресу " + host
+                            + " (проверьте адрес, порт и HTTPS/WSS)");
+                }
+                throw new IOException("TLS: " + (m == null ? "handshake failed" : m));
             }
         }
         socket = s;
@@ -128,11 +142,46 @@ public class WsClient {
             }
             throw new HandshakeException(status, statusLine);
         }
+        String accept = null;
+        String upgradeHdr = null;
+        String connHdr = null;
         String l;
         int guard = 0;
-        while ((l = readLine()) != null && !l.isEmpty() && guard++ < 100) { /* skip headers */ }
+        while ((l = readLine()) != null && !l.isEmpty() && guard++ < 100) {
+            int colon = l.indexOf(':');
+            if (colon <= 0) continue;
+            String hn = l.substring(0, colon).trim();
+            String hv = l.substring(colon + 1).trim();
+            if (hn.equalsIgnoreCase("Sec-WebSocket-Accept")) accept = hv;
+            else if (hn.equalsIgnoreCase("Upgrade")) upgradeHdr = hv;
+            else if (hn.equalsIgnoreCase("Connection")) connHdr = hv;
+        }
+        if (guard >= 100) {
+            try { s.close(); } catch (IOException ignored) { }
+            throw new IOException("bad handshake: слишком много заголовков");
+        }
+        boolean upgradeOk = upgradeHdr != null && upgradeHdr.toLowerCase(java.util.Locale.ROOT).contains("websocket");
+        boolean connOk = connHdr != null && connHdr.toLowerCase(java.util.Locale.ROOT).contains("upgrade");
+        // RFC 6455: сервер обязан вернуть Upgrade/Connection и base64(SHA-1(key + GUID))
+        if (!upgradeOk || !connOk || accept == null || !accept.equals(wsAccept(key))) {
+            try { s.close(); } catch (IOException ignored) { }
+            throw new IOException("bad handshake: неверные заголовки Upgrade/Connection/Sec-WebSocket-Accept (не WebSocket-сервер?)");
+        }
         s.setSoTimeout(0);
         lastIncoming = System.currentTimeMillis();
+    }
+
+    private static final int MAX_FRAME = 32 * 1024 * 1024;
+    private static final int MAX_MESSAGE = 64 * 1024 * 1024;
+
+    private static String wsAccept(String key) throws IOException {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+            byte[] d = md.digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("UTF-8"));
+            return Base64.encodeToString(d, Base64.NO_WRAP);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("SHA-1 недоступен");
+        }
     }
 
     private String readLine() throws IOException {
@@ -141,7 +190,7 @@ public class WsClient {
         while ((c = in.read()) >= 0) {
             if (c == '\n') break;
             if (c != '\r') b.write(c);
-            if (b.size() > 8192) break;
+            if (b.size() > 8192) throw new IOException("строка заголовка длиннее 8192 байт");
         }
         if (c < 0 && b.size() == 0) return null;
         return b.toString("UTF-8");
@@ -164,16 +213,36 @@ public class WsClient {
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
                 long len = b1 & 0x7F;
+                // RSV-биты (расширений не используем) и серверное маскирование запрещены RFC 6455
+                if ((b0 & 0x70) != 0) { reason = "rsv bits"; break; }
+                if (masked) { reason = "masked frame from server"; break; }
+                if (opcode != 0x0 && opcode != 0x1 && opcode != 0x2 && opcode != 0x8 && opcode != 0x9 && opcode != 0xA) {
+                    reason = "bad opcode"; break;
+                }
                 if (len == 126) {
                     int hi = in.read(), lo = in.read();
-                    if (lo < 0) break;
+                    if (hi < 0 || lo < 0) { reason = "eof"; break; }
                     len = ((long) hi << 8) | lo;
                 } else if (len == 127) {
                     long l = 0;
-                    for (int i = 0; i < 8; i++) { int x = in.read(); if (x < 0) return; l = (l << 8) | x; }
+                    boolean ok = true;
+                    for (int i = 0; i < 8; i++) {
+                        int x = in.read();
+                        if (x < 0) { ok = false; break; }
+                        l = (l << 8) | x;
+                    }
+                    if (!ok) { reason = "eof"; break; }
                     len = l;
                 }
-                if (len > 32 * 1024 * 1024) { reason = "frame too large"; break; }
+                // старший бит 64-битной длины (len < 0) и слишком большие фреймы — отказ, без NegativeArraySizeException
+                if (len < 0 || len > MAX_FRAME) { reason = "frame too large"; break; }
+                if (opcode >= 0x8 && (!fin || len > 125)) { reason = "bad control frame"; break; }
+                if (opcode == 0x0 && fragOpcode == -1) { reason = "bad continuation"; break; }
+                if ((opcode == 0x1 || opcode == 0x2) && fragOpcode != -1) { reason = "data frame inside fragmented message"; break; }
+                long total = (opcode == 0x0 ? frag.size() : 0L) + len;
+                if ((opcode == 0x0 || opcode == 0x1 || opcode == 0x2) && total > MAX_MESSAGE) {
+                    reason = "message too large"; break;
+                }
                 byte[] mask = null;
                 if (masked) {
                     mask = readFully(4);
@@ -199,14 +268,14 @@ public class WsClient {
                         break;
                     case 0x0: // continuation
                         frag.write(payload);
-                        if (fin && fragOpcode == 0x1) {
-                            cb.onText(frag.toString("UTF-8"));
+                        if (fin) {
+                            if (fragOpcode == 0x1) cb.onText(frag.toString("UTF-8"));
                             frag.reset();
                             fragOpcode = -1;
                         }
                         break;
-                    case 0x8: // close
-                        try { sendFrame(0x8, payload.length > 0 ? new byte[0] : new byte[0]); } catch (IOException ignored) { }
+                    case 0x8: // close: отвечаем тем же телом (RFC 6455)
+                        try { sendFrame(0x8, payload); } catch (IOException ignored) { }
                         reason = "server close";
                         closed = true;
                         break;

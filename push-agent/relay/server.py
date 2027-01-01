@@ -38,6 +38,9 @@ ENROLL_WINDOW = 3600
 CRASH_RATE_LIMIT = 60    # /v1/crash в час на IP
 CRASH_WINDOW = 3600
 CRASH_DIR = os.environ.get("HOMED_PUSH_CRASH", os.path.join(BASE_DIR, "crashes"))
+CRASH_MAX_FILES = 500          # ротация: держим не больше 500 файлов
+CRASH_MAX_AGE = 30 * 86400     # и не старше 30 дней
+HTTP_TIMEOUT = 20              # таймаут сокета на соединение (сек)
 MAX_NAME = 64
 MAX_TITLE = 200
 MAX_BODY_TEXT = 2000
@@ -142,7 +145,14 @@ class OAuth:
             pem = cred.get("private_key")
             if not pem:
                 raise RuntimeError("service account: нет private_key")
-            if not os.path.exists(SA_PEM):
+            need_write = True
+            if os.path.exists(SA_PEM):
+                try:
+                    with open(SA_PEM, "r", encoding="utf-8") as pf:
+                        need_write = pf.read() != pem
+                except OSError:
+                    need_write = True
+            if need_write:
                 fd = os.open(SA_PEM, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as pf:
                     pf.write(pem)
@@ -211,11 +221,14 @@ def fcm_send(token, title, body, data=None):
 
     status: "ok" | "unregistered" | "retry" | "error"
     """
+    d = {str(k): str(v) for k, v in (data or {}).items()}
+    d.setdefault("title", title)
+    d.setdefault("body", body)
     msg = {
         "message": {
             "token": token,
             "notification": {"title": title, "body": body},
-            "data": {str(k): str(v) for k, v in (data or {}).items()},
+            "data": d,
             "android": {
                 "priority": "high",
                 "notification": {
@@ -251,8 +264,8 @@ def fcm_send(token, title, body, data=None):
                 err_code = next((d.get("errorCode") for d in err_code if isinstance(d, dict) and d.get("errorCode")), None)
             except Exception:
                 pass
-            if code == 404 or err_code == "UNREGISTERED":
-                return "unregistered", False, err_code or "NOT_FOUND"
+            if err_code == "UNREGISTERED":
+                return "unregistered", False, err_code
             if code == 401:
                 OAUTH.invalidate()
                 last_err = 401
@@ -305,6 +318,31 @@ _rate = {}
 _rate_lock = threading.Lock()
 
 
+_last_prune = [0.0]
+
+
+def _prune_rate(d, now, window, max_keys=10000):
+    """Удалить протухшие ключи лимитера (иначе словарь растёт с числом уникальных IP/установок)."""
+    if len(d) <= max_keys:
+        return
+    for k in list(d):
+        q = d[k]
+        if not q or now - q[-1] > window:
+            del d[k]
+
+
+def _periodic_prune(now):
+    """Раз в минуту чистим все лимитеры целиком (не только при переполнении)."""
+    if now - _last_prune[0] < 60:
+        return
+    _last_prune[0] = now
+    for dct, win in ((_rate, 60), (_enroll_rate, ENROLL_WINDOW), (_crash_rate, CRASH_WINDOW)):
+        for k in list(dct):
+            q = dct[k]
+            if not q or now - q[-1] > win:
+                del dct[k]
+
+
 def rate_ok(install_id):
     now = time.time()
     with _rate_lock:
@@ -317,6 +355,8 @@ def rate_ok(install_id):
         if len(q) >= RATE_LIMIT:
             return False
         q.append(now)
+        _prune_rate(_rate, now, 60)
+        _periodic_prune(now)
         return True
 
 
@@ -336,11 +376,8 @@ def enroll_rate_ok(ip):
         if len(q) >= ENROLL_RATE_LIMIT:
             return False
         q.append(now)
-        # редкая чистка старых ключей, чтобы словарь не рос бесконечно
-        if len(_enroll_rate) > 10000:
-            for k in list(_enroll_rate):
-                if not _enroll_rate[k]:
-                    del _enroll_rate[k]
+        _prune_rate(_enroll_rate, now, ENROLL_WINDOW)
+        _periodic_prune(now)
         return True
 
 
@@ -360,11 +397,40 @@ def crash_rate_ok(ip):
         if len(q) >= CRASH_RATE_LIMIT:
             return False
         q.append(now)
-        if len(_crash_rate) > 10000:
-            for k in list(_crash_rate):
-                if not _crash_rate[k]:
-                    del _crash_rate[k]
+        _prune_rate(_crash_rate, now, CRASH_WINDOW)
+        _periodic_prune(now)
         return True
+
+
+def _prune_crashes():
+    """Ротация каталога crashes: старые по возрасту и лишние по количеству."""
+    try:
+        now = time.time()
+        names = []
+        for n in os.listdir(CRASH_DIR):
+            if not n.endswith(".json"):
+                continue
+            p = os.path.join(CRASH_DIR, n)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if now - st.st_mtime > CRASH_MAX_AGE:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+                continue
+            names.append((st.st_mtime, p))
+        if len(names) > CRASH_MAX_FILES:
+            names.sort()
+            for _, p in names[:len(names) - CRASH_MAX_FILES]:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def save_crash(obj):
@@ -378,6 +444,7 @@ def save_crash(obj):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
+    _prune_crashes()
     return path
 
 
@@ -394,6 +461,7 @@ def clean_name(value, fallback=""):
 class Handler(BaseHTTPRequestHandler):
     server_version = "homed-push/1.0"
     protocol_version = "HTTP/1.1"
+    timeout = HTTP_TIMEOUT  # StreamRequestHandler ставит этот таймаут на сокет
 
     def log_message(self, fmt, *args):
         pass  # свой лог, без токенов/ключей
@@ -404,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -452,13 +522,16 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_crash()
             return
         if path not in ("/v1/register", "/v1/notify"):
+            self.close_connection = True
             self._reply(404, {"ok": False, "error": "not found"})
             return
         install = auth_install(self.headers.get("Authorization"))
         if install is None:
+            self.close_connection = True
             self._reply(401, {"ok": False, "error": "unauthorized"})
             return
         if not rate_ok(install["id"]):
+            self.close_connection = True
             self._reply(429, {"ok": False, "error": "rate limited"})
             return
         obj, err = self._read_json()
@@ -474,6 +547,7 @@ class Handler(BaseHTTPRequestHandler):
         """Самовыдача установки без авторизации: ключ показывается один раз, хранится хэш."""
         ip = self._client_ip()
         if not enroll_rate_ok(ip):
+            self.close_connection = True
             self._reply(429, {"ok": False, "error": "too many enroll requests, try later"})
             return
         obj, err = self._read_json(allow_empty=True)
@@ -502,6 +576,7 @@ class Handler(BaseHTTPRequestHandler):
         """Приём краш-репорта от приложения без авторизации (только сохранение файла)."""
         ip = self._client_ip()
         if not crash_rate_ok(ip):
+            self.close_connection = True
             self._reply(429, {"ok": False, "error": "rate limited"})
             return
         obj, err = self._read_json(max_body=MAX_CRASH_BODY)
@@ -525,27 +600,44 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(403, {"ok": False, "error": "install_id does not match key"})
             return
         token = obj.get("token")
-        device = (obj.get("device") or obj.get("name") or "")[:64]
+        raw_dev = obj.get("device")
+        if raw_dev is None:
+            raw_dev = obj.get("name")
+        if isinstance(raw_dev, (int, float, bool)):
+            raw_dev = str(raw_dev)
+        device = clean_name(raw_dev) if raw_dev is not None else ""
+        if device is None:
+            self._reply(400, {"ok": False, "error": "bad device"})
+            return
         if not isinstance(token, str) or not (20 <= len(token) <= 4096):
             self._reply(400, {"ok": False, "error": "bad token"})
             return
         now = int(time.time())
         conn = db()
-        cnt = conn.execute("SELECT COUNT(*) FROM tokens WHERE install_id=?", (install["id"],)).fetchone()[0]
-        exist = conn.execute("SELECT 1 FROM tokens WHERE token=?", (token,)).fetchone()
-        if exist is None and cnt >= MAX_TOKENS_PER_INSTALL:
-            # выкидываем самый старый токен установки
-            old = conn.execute("SELECT token FROM tokens WHERE install_id=? ORDER BY last_seen ASC LIMIT ?",
-                               (install["id"], cnt - MAX_TOKENS_PER_INSTALL + 1)).fetchall()
-            for r in old:
-                conn.execute("DELETE FROM tokens WHERE token=?", (r["token"],))
-        conn.execute(
-            "INSERT INTO tokens(token, install_id, device, created, last_seen) VALUES(?,?,?,?,?) "
-            "ON CONFLICT(token) DO UPDATE SET install_id=excluded.install_id, device=excluded.device, last_seen=excluded.last_seen",
-            (token, install["id"], device, now, now),
-        )
-        conn.commit()
-        total = conn.execute("SELECT COUNT(*) FROM tokens WHERE install_id=?", (install["id"],)).fetchone()[0]
+        try:
+            conn.execute("BEGIN IMMEDIATE")  # сериализуем параллельные регистрации
+            cnt = conn.execute("SELECT COUNT(*) FROM tokens WHERE install_id=?", (install["id"],)).fetchone()[0]
+            exist = conn.execute("SELECT 1 FROM tokens WHERE token=?", (token,)).fetchone()
+            if exist is None and cnt >= MAX_TOKENS_PER_INSTALL:
+                # выкидываем самый старый токен установки
+                old = conn.execute("SELECT token FROM tokens WHERE install_id=? ORDER BY last_seen ASC LIMIT ?",
+                                   (install["id"], cnt - MAX_TOKENS_PER_INSTALL + 1)).fetchall()
+                for r in old:
+                    conn.execute("DELETE FROM tokens WHERE token=?", (r["token"],))
+            conn.execute(
+                "INSERT INTO tokens(token, install_id, device, created, last_seen) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(token) DO UPDATE SET install_id=excluded.install_id, device=excluded.device, last_seen=excluded.last_seen",
+                (token, install["id"], device, now, now),
+            )
+            conn.commit()
+            total = conn.execute("SELECT COUNT(*) FROM tokens WHERE install_id=?", (install["id"],)).fetchone()[0]
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            conn.close()
+            raise
         conn.close()
         log("register install=%s device=%r tokens=%d" % (install["name"], device, total))
         self._reply(200, {"ok": True, "install_id": install["id"], "tokens": total})
@@ -553,14 +645,25 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_notify(self, install, obj):
         title = obj.get("title")
         body = obj.get("body")
-        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        clean_data = {}
+        raw_data = obj.get("data")
+        if isinstance(raw_data, dict):
+            for k, v in list(raw_data.items())[:20]:
+                if isinstance(v, (str, int, float, bool)) and k is not None:
+                    clean_data[str(k)[:64]] = str(v)[:1024]
         if not isinstance(title, str) or not title.strip():
             title = "HOMEd"
         if not isinstance(body, str):
             body = ""
         title = title.strip()[:MAX_TITLE]
         body = body[:MAX_BODY_TEXT]
-        data = {str(k): str(v) for k, v in data.items()}
+        # FCM лимит 4096 байт на сообщение; title/body идут и в notification, и в data (×2)
+        def payload_bytes(bb):
+            return len(title.encode("utf-8")) * 2 + len(bb.encode("utf-8")) * 2 + 512 + sum(
+                len(k.encode("utf-8")) + len(v.encode("utf-8")) + 8 for k, v in clean_data.items())
+        while body and payload_bytes(body) > 3500:
+            body = body[:max(0, len(body) * 3 // 4)]
+        data = clean_data
         data.setdefault("title", title)
         data.setdefault("body", body)
         res = notify_install(install["id"], title, body, data)

@@ -139,6 +139,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     private String updRunState = "";
     private long updStartAt = 0;
     private String updAutoKey = null;
+    private String updRunId = "";
     private PushSetup pushSetup;
     private boolean automationEditorOpen = false;
     // обновление приложения с GitHub Releases
@@ -2557,23 +2558,25 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
 
         /** Скрипт обновления: отсоединяется в root-cgroup (переживает остановку homed-automation при prerm),
      *  автоопределяет пакетный менеджер, пишет лог в /tmp/homed-android-update.log с маркером DONE. */
-    private String buildUpdateScript(String pkgs) {
+    private String buildUpdateScript(String pkgs, String rid) {
         return "#!/bin/sh\n"
                 + "sh -c '\n"
                 + "  echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null\n"
                 + "  LOG=/tmp/homed-android-update.log\n"
+                + "  RID=" + rid + "\n"
                 + "  {\n"
-                + "    echo \"=== start $(date) ===\"\n"
+                + "    echo \"=== start rid=$RID $(date) ===\"\n"
+                + "    RC=1\n"
                 + "    if command -v opkg >/dev/null 2>&1; then\n"
-                + "      opkg update; opkg upgrade " + pkgs + "\n"
+                + "      opkg update && opkg upgrade " + pkgs + "; RC=$?\n"
                 + "    elif command -v apt-get >/dev/null 2>&1; then\n"
-                + "      apt-get update; DEBIAN_FRONTEND=noninteractive apt-get -y upgrade " + pkgs + "\n"
+                + "      apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y " + pkgs + "; RC=$?\n"
                 + "    elif command -v apk >/dev/null 2>&1; then\n"
-                + "      apk update; apk upgrade " + pkgs + "\n"
+                + "      apk update && apk upgrade " + pkgs + "; RC=$?\n"
                 + "    else\n"
                 + "      echo \"пакетный менеджер (opkg/apt/apk) не найден\"\n"
                 + "    fi\n"
-                + "    echo \"=== DONE rc=$? $(date) ===\"\n"
+                + "    echo \"=== DONE rc=$RC rid=$RID $(date) ===\"\n"
                 + "  } > $LOG 2>&1\n"
                 + "' >/dev/null 2>&1 &\n"
                 + "echo started\n";
@@ -2656,7 +2659,8 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             return;
         }
         updAutoKey = as.key;
-        String script = buildUpdateScript(TextUtils.join(" ", pkgs));
+        updRunId = String.valueOf(System.currentTimeMillis());
+        String script = buildUpdateScript(TextUtils.join(" ", pkgs), updRunId);
         try {
             JSONObject a = new JSONObject();
             a.put("name", "HOMEd Android: обновление");
@@ -2723,11 +2727,25 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             }
             String st = as.states == null ? "" : as.states.optString("homed_android_update_status", "");
             if (!st.isEmpty()) updLog = st;
-            boolean done = updLog.contains("=== DONE");
+            // DONE от предыдущего запуска (без нашего rid) игнорируем
+            boolean done = updLog.contains("=== DONE") && (updRunId == null || updLog.contains("rid=" + updRunId));
+            int rc = 0;
+            if (done) {
+                int di = updLog.lastIndexOf("=== DONE rc=");
+                if (di >= 0) {
+                    try {
+                        String tailRc = updLog.substring(di + "=== DONE rc=".length());
+                        int sp = 0;
+                        while (sp < tailRc.length() && Character.isDigit(tailRc.charAt(sp))) sp++;
+                        if (sp > 0) rc = Integer.parseInt(tailRc.substring(0, sp));
+                    } catch (Exception ignored) { }
+                }
+            }
             long elapsed = System.currentTimeMillis() - updStartAt;
             if (done || elapsed > 10 * 60 * 1000L) {
                 updRunning = false;
-                updRunState = done ? "готово" : "не дождались завершения — см. лог";
+                updRunState = !done ? "не дождались завершения — см. лог"
+                        : (rc == 0 ? "готово" : "ошибка (rc=" + rc + ") — см. лог");
                 String uuid = findUpdateAutomation(as);
                 if (!uuid.isEmpty()) publishAuto(as, "removeAutomation", "automation", uuid);
                 refresh(true);

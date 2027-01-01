@@ -228,7 +228,7 @@ public class Controls {
                 double cur = value == null ? min : numOf(value);
                 valueView.setText(Ui.formatValue(value, option, false));
                 top.addView(valueView);
-                int steps = (int) Math.round((max - min) / step);
+                int steps = (int) Math.floor((max - min) / step + 1e-9);
                 if (steps > 0 && steps <= 1000) {
                     int prog = (int) Math.round((cur - min) / step);
                     prog = Math.max(0, Math.min(steps, prog));

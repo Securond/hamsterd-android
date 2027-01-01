@@ -144,7 +144,9 @@ public class ConnectView extends ScrollView {
         String pt = path.getText().toString().trim();
         // Если вставили URL целиком (https://domain:8443/homed/) — разбираем на части
         if (h.contains("://")) {
-            if (h.toLowerCase(java.util.Locale.US).startsWith("https://")) tlsOn = true;
+            String low = h.toLowerCase(java.util.Locale.US);
+            if (low.startsWith("https://") || low.startsWith("wss://")) tlsOn = true;
+            else if (low.startsWith("http://") || low.startsWith("ws://")) tlsOn = false;
             int i = h.indexOf("://");
             h = h.substring(i + 3);
             int slash = h.indexOf('/');
@@ -154,18 +156,29 @@ public class ConnectView extends ScrollView {
                 if (pt.isEmpty() || "/".equals(pt)) pt = sub;
             }
         }
-        int colon = h.lastIndexOf(':');
-        if (colon > 0) {
-            String pp = h.substring(colon + 1);
-            if (pp.matches("\\d+")) {
-                port.setText(pp);
-                h = h.substring(0, colon);
+        // IPv6 в скобках: [::1]:8443; без скобок порт не отделяем
+        if (h.startsWith("[")) {
+            int rb = h.indexOf(']');
+            if (rb > 0) {
+                String rest = h.substring(rb + 1);
+                h = h.substring(1, rb);
+                if (rest.startsWith(":") && rest.substring(1).matches("\\d+")) port.setText(rest.substring(1));
+            }
+        } else if (h.indexOf(':') == h.lastIndexOf(':')) {
+            int colon = h.lastIndexOf(':');
+            if (colon > 0) {
+                String pp = h.substring(colon + 1);
+                if (pp.matches("\\d+")) {
+                    port.setText(pp);
+                    h = h.substring(0, colon);
+                }
             }
         }
         if (h.isEmpty()) { error.setText("Укажите адрес сервера"); return; }
         int p;
         try { p = Integer.parseInt(port.getText().toString().trim()); }
         catch (Exception e) { error.setText("Некорректный порт"); return; }
+        if (p < 1 || p > 65535) { error.setText("Порт должен быть от 1 до 65535"); return; }
         tls.setChecked(tlsOn);
         path.setText(pt);
         error.setText("");

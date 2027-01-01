@@ -134,8 +134,9 @@ public class HomedApp extends Application {
             final String th = Thread.currentThread().getName();
             final String tx = text;
             Thread w = new Thread(() -> sendCrash(t, dev, and, th, tx), "homed-diag");
+            w.setDaemon(true);
             w.start();
-            w.join(6000);
+            // без join: sendDiag зовётся из главного потока (тап по уведомлению) — ожидание 6 с давало ANR
         } catch (Throwable ignored) { }
     }
 
