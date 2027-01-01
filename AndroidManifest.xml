@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ru.community.homed"
-    android:versionCode="56"
-    android:versionName="0.54">
+    android:versionCode="71"
+    android:versionName="0.55">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
 
@@ -80,6 +80,11 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- Тапы по ячейкам плашки-уведомления -->
+        <receiver
+            android:name=".ShadePanelReceiver"
+            android:exported="false" />
+
         <!-- Приём FCM push -->
         <service
             android:name=".HomedMessagingService"
@@ -87,6 +92,77 @@
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
+        </service>
+
+        <!-- Пульт устройств Android (Device Controls, Android 11+) -->
+        <service
+            android:name=".HomedControlsService"
+            android:label="HAMSTERd"
+            android:permission="android.permission.BIND_CONTROLS"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.controls.ControlsProviderService" />
+            </intent-filter>
+        </service>
+
+        <!-- Плитка HAMSTERd в системной шторке (Quick Settings), слот 1 -->
+        <service
+            android:name=".HomedTile1"
+            android:label="HAMSTERd"
+            android:icon="@drawable/ic_qs_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <!-- Плитка HAMSTERd в системной шторке (Quick Settings), слот 2 -->
+        <service
+            android:name=".HomedTile2"
+            android:label="HAMSTERd"
+            android:icon="@drawable/ic_qs_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <!-- Плитка HAMSTERd в системной шторке (Quick Settings), слот 3 -->
+        <service
+            android:name=".HomedTile3"
+            android:label="HAMSTERd"
+            android:icon="@drawable/ic_qs_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <!-- Плитка HAMSTERd в системной шторке (Quick Settings), слот 4 -->
+        <service
+            android:name=".HomedTile4"
+            android:label="HAMSTERd"
+            android:icon="@drawable/ic_qs_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
         </service>
 
         <activity
@@ -97,6 +173,10 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- долгий тап по плитке в шторке открывает наши настройки плиток/плашки -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
         </activity>
 

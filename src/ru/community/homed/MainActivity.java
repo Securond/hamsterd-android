@@ -14,6 +14,7 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     /** Extras интента уведомления (наш Push.show кладёт их в PendingIntent). */
     public static final String EXTRA_PUSH_TITLE = "homed_push_title";
     public static final String EXTRA_PUSH_BODY = "homed_push_body";
+    public static final String EXTRA_OPEN_QS = "homed_open_qs";
 
     private static volatile WeakReference<MainActivity> foreground = new WeakReference<>(null);
 
@@ -27,6 +28,7 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     private long lastRefresh = 0;
     private boolean refreshScheduled = false;
     private boolean connectingFromForm = false;
+    private boolean pendingOpenQs = false;
     private FrameLayout bannerView;
 
     private final Runnable doRefresh = () -> {
@@ -49,11 +51,13 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         Push.ensureChannel(this);
         Push.initFcm(this);
         askPushPermissionOnce();
+        if (ShadePanel.isEnabled(this)) ShadePanel.refresh(this);
 
         if (settings.host().isEmpty()) showConnect(null);
         else startClient();
 
         handlePushIntent(getIntent());
+        if (handleOpenQsIntent(getIntent())) pendingOpenQs = true;
     }
 
     @Override
@@ -61,6 +65,24 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         super.onNewIntent(intent);
         setIntent(intent);
         handlePushIntent(intent);
+        if (handleOpenQsIntent(intent)) {
+            if (mainView != null) mainView.openQsSection();
+            else pendingOpenQs = true;
+        }
+    }
+
+    /** Открыть сразу раздел «Плитки в шторке» (переход из плитки Quick Settings). */
+    private boolean handleOpenQsIntent(android.content.Intent it) {
+        try {
+            if (it == null) return false;
+            // долгий тап по плитке в шторке: система запускает activity с action QS_TILE_PREFERENCES
+            if ("android.service.quicksettings.action.QS_TILE_PREFERENCES".equals(it.getAction())) return true;
+            if (it.getBooleanExtra(EXTRA_OPEN_QS, false)) {
+                it.removeExtra(EXTRA_OPEN_QS);
+                return true;
+            }
+        } catch (Throwable ignored) { }
+        return false;
     }
 
     @Override
@@ -292,7 +314,10 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == Push.REQ_POST_NOTIFICATIONS && mainView != null) mainView.refresh(true);
+        if (requestCode == Push.REQ_POST_NOTIFICATIONS) {
+            if (ShadePanel.isEnabled(this)) ShadePanel.refresh(this);
+            if (mainView != null) mainView.refresh(true);
+        }
     }
 
     @Override
@@ -397,6 +422,10 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         ui.post(() -> {
             if (client != src) return;
             scheduleRefresh();
+            if (pendingOpenQs && mainView != null && client.state() == HomedClient.ST_CONNECTED) {
+                pendingOpenQs = false;
+                mainView.openQsSection();
+            }
         });
     }
 

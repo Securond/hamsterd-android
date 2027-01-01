@@ -23,6 +23,9 @@ import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.viewpager2.widget.ViewPager2;
+
 import org.json.JSONArray;
 import java.io.File;
 import org.json.JSONObject;
@@ -78,18 +81,19 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     private LinearLayout drawerPanel;
     private boolean drawerOpen = false;
     private float drawerDownX, drawerDownY;
-    private float pgDownX, pgDownY;
-    private boolean pgCandidate = false, pgCaptured = false;
-    private int lastSwipeDir = 0;
-    private float pgLastX, pgLastT;
-    private ScrollView peekScroll;
-    private LinearLayout peekContent;
-    private int peekDir = 0;
-    private String peekKey = null;
+    private float edgeDownX, edgeDownY;
+    private boolean edgeCandidate = false, edgeCaptured = false;
+    private boolean seekTouch = false;
     private LinearLayout menusRow;
     private HorizontalScrollView menusScroll;
-    private ScrollView scroll;
-    private LinearLayout content;
+    private ViewPager2 pager;
+    private PageAdapter pagerAdapter;
+    private int pagerScrollState = ViewPager2.SCROLL_STATE_IDLE;
+    private boolean userSwipeActive = false;
+    private boolean syncingPager = false;
+    private boolean idleRebuildPosted = false;
+    private int dataGen = 0;
+    private LinearLayout content;    // контейнер, в который сейчас строится страница
     private FrameLayout overlay;
 
     private List<Tab> tabs = new ArrayList<>();
@@ -125,7 +129,6 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     private long lastModelRefreshAt = 0;
     private boolean modelRefreshPosted = false;
     private volatile boolean pointerDown = false;
-    private volatile boolean swipeBusy = false;
     private volatile long pointerDownAt = 0;
     private final Map<String, Integer> chartRangeSel = new HashMap<>();
     // проверка обновлений сервисов HOMEd (репозиторий opkg.homed.dev)
@@ -223,20 +226,58 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         menusScroll.addView(menusRow, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         menusScroll.setVisibility(GONE);
 
-        // ---- контент ----
-        scroll = new ScrollView(ctx);
-        scroll.setFillViewport(true);
-        content = new LinearLayout(ctx);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 20));
-        content.setOnTouchListener((v, ev) -> {
-            int a = ev.getActionMasked();
-            if (a == android.view.MotionEvent.ACTION_DOWN) { pointerDown = true; pointerDownAt = System.currentTimeMillis(); }
-            else if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) pointerDown = false;
-            return false;
+        // ---- контент: настоящий пейджер (ViewPager2) по вкладкам ----
+        pager = new ViewPager2(ctx);
+        pager.setOrientation(ViewPager2.ORIENTATION_HORIZONTAL);
+        pager.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
+        pagerAdapter = new PageAdapter();
+        pager.setAdapter(pagerAdapter);
+        // убираем анимацию смены item'ов RecyclerView (иначе мигание при обновлении модели)
+        // и отключаем prefetch: он лезет собирать страницу через одну прямо во время свайпа,
+        // а мы готовим соседние страницы заранее в простое (pageCache)
+        if (pager.getChildCount() > 0 && pager.getChildAt(0) instanceof RecyclerView) {
+            RecyclerView rv0 = (RecyclerView) pager.getChildAt(0);
+            rv0.setItemAnimator(null);
+            if (rv0.getLayoutManager() != null) rv0.getLayoutManager().setItemPrefetchEnabled(false);
+        }
+        pager.registerOnPageChangeCallback(new ViewPager2.OnPageChangeCallback() {
+            @Override
+            public void onPageScrollStateChanged(int state) {
+                pagerScrollState = state;
+                if (state == ViewPager2.SCROLL_STATE_DRAGGING || state == ViewPager2.SCROLL_STATE_SETTLING) {
+                    if (state == ViewPager2.SCROLL_STATE_DRAGGING) userSwipeActive = true;
+                    // на время жеста/анимации — аппаратные слои: страницы не перерисовываются каждый кадр
+                    setPagerLayers(true);
+                } else if (state == ViewPager2.SCROLL_STATE_IDLE) {
+                    userSwipeActive = false;
+                    setPagerLayers(false);
+                    onPagerIdle();
+                }
+            }
+
+            @Override
+            public void onPageSelected(int position) {
+                if (pagerAdapter == null || position < 0 || position >= pagerAdapter.pages.size()) return;
+                Tab t = pagerAdapter.pages.get(position);
+                if (t == null || t.key == null) return;
+                // Выбор вкладки пользователем — только когда идёт настоящий свайп.
+                // Программная/первичная установка позиции (старт, меню) не должна
+                // запоминаться как «пользователь выбрал», иначе старт застрянет на
+                // единственной доступной вкладке (напр. «Настройки» до прихода данных).
+                if (syncingPager || !userSwipeActive) {
+                    if (!userPickedTab) currentTabKey = t.key;
+                    return;
+                }
+                currentTabKey = t.key;
+                userPickedTab = true;
+                editMode = false;
+                closeChart();
+                buildMenus();
+                updatePagerInput();
+                        scheduleIdleRebuild();
+            }
         });
-        scroll.addView(content, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        column.addView(scroll, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        column.addView(pager, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ---- боковое меню (шторка слева) ----
         drawer = new FrameLayout(ctx);
@@ -282,6 +323,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         final int dw = drawerPanel.getLayoutParams().width;
         drawerPanel.setTranslationX(-dw);
         drawer.setVisibility(VISIBLE);
+        updatePagerInput();
         drawerPanel.animate().translationX(0f).setDuration(180).start();
     }
 
@@ -290,7 +332,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         drawerOpen = false;
         final int dw = drawerPanel.getLayoutParams().width;
         drawerPanel.animate().translationX(-dw).setDuration(160).withEndAction(() -> {
-            if (!drawerOpen) drawer.setVisibility(GONE);
+            if (!drawerOpen) { drawer.setVisibility(GONE); updatePagerInput(); }
         }).start();
     }
 
@@ -374,226 +416,192 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     }
 
     /**
-     * Жесты: свайп от левого края — шторка меню; горизонтальный свайп по содержимому —
-     * листание вкладок как в настоящем пейджере: рядом с текущей страницей едет
-     * реальная соседняя страница (видна при перетаскивании), при отпускании обе
-     * доводятся до конца (переход) или возвращаются на место.
+     * Жесты: свайп от левого края экрана — шторка меню; листание вкладок — штатный
+     * ViewPager2 (RecyclerView: fling, snap, краевые эффекты, VelocityTracker).
+     * Здесь только: придерживаем пейджер, когда касание попало на слайдер (SeekBar),
+     * и не даём пейджеру перехватить свайп-открытие шторки от левого края.
      */
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
         int act = ev.getActionMasked();
         if (act == android.view.MotionEvent.ACTION_DOWN) {
-            drawerDownX = ev.getX();
-            drawerDownY = ev.getY();
-            pgDownX = ev.getX();
-            pgDownY = ev.getY();
-            pgLastX = ev.getX();
-            pgLastT = ev.getEventTime();
-            pgCaptured = false;
-            pgCandidate = overlay.getVisibility() != VISIBLE && !drawerOpen && !editMode && !automationEditorOpen
-                    && !(ev.getX() < Ui.dp(ctx, 24)) && !onSeekBar(ev.getRawX(), ev.getRawY());
+            edgeDownX = ev.getX();
+            edgeDownY = ev.getY();
+            edgeCaptured = false;
+            edgeCandidate = overlay.getVisibility() != VISIBLE && !drawerOpen
+                    && ev.getX() < Ui.dp(ctx, 24);
+            if (overlay.getVisibility() != VISIBLE && !drawerOpen) {
+                boolean seek = onSeekBar(ev.getRawX(), ev.getRawY());
+                if (seek != seekTouch) {
+                    seekTouch = seek;
+                    updatePagerInput();
+                }
+            }
         } else if (act == android.view.MotionEvent.ACTION_MOVE) {
-            float x = ev.getX();
-            float y = ev.getY();
-            if (pgCandidate && !pgCaptured) {
-                float dx = x - pgDownX;
-                float dy = y - pgDownY;
-                if (Math.abs(dx) > Ui.dp(ctx, 8) && Math.abs(dx) > Math.abs(dy) * 1.2f) {
-                    pgCaptured = true;
-                    swipeBusy = true;
-                    scroll.animate().cancel();
-                    if (peekScroll != null) peekScroll.animate().cancel();
-                    // отменяем доставку жеста детям (скролл, плитки)
+            if (edgeCandidate && !edgeCaptured) {
+                float dx = ev.getX() - edgeDownX;
+                float dy = ev.getY() - edgeDownY;
+                if (dx > Ui.dp(ctx, 12) && Math.abs(dx) > Math.abs(dy) * 1.2f) {
+                    edgeCaptured = true;
+                    // отменяем доставку жеста детям (пейджер/скролл)
                     android.view.MotionEvent cancel = android.view.MotionEvent.obtain(ev);
                     cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
                     super.dispatchTouchEvent(cancel);
                     cancel.recycle();
                 }
             }
-            if (pgCaptured) {
-                dragSwipeTo(x - pgDownX);
-                pgLastX = x;
-                pgLastT = ev.getEventTime();
-                return true;
-            }
+            if (edgeCaptured) return true;
         } else if (act == android.view.MotionEvent.ACTION_UP) {
-            if (pgCaptured) {
-                pgCaptured = false;
-                pgCandidate = false;
-                finishSwipe(ev);
-                return true;
+            boolean wasEdge = edgeCaptured;
+            edgeCaptured = false;
+            edgeCandidate = false;
+            if (seekTouch) {
+                seekTouch = false;
+                updatePagerInput();
             }
-            if (!drawerOpen) {
-                float dx = ev.getX() - drawerDownX;
-                float dy = Math.abs(ev.getY() - drawerDownY);
-                if (drawerDownX < Ui.dp(ctx, 24) && dx > Ui.dp(ctx, 60) && dy < Ui.dp(ctx, 90)) {
-                    openDrawer();
-                }
+            if (wasEdge) {
+                openDrawer();
+                return true;
             }
         } else if (act == android.view.MotionEvent.ACTION_CANCEL) {
-            if (pgCaptured) {
-                pgCaptured = false;
-                pgCandidate = false;
-                animateSwipeBack();
-            } else {
-                pgCandidate = false;
+            edgeCaptured = false;
+            edgeCandidate = false;
+            if (seekTouch) {
+                seekTouch = false;
+                updatePagerInput();
             }
         }
         return super.dispatchTouchEvent(ev);
     }
 
-    // ---------- пейджер: перетаскивание с соседней страницей ----------
+    // ---------- пейджер (ViewPager2) ----------
 
-    private boolean neighborExists(int dir) {
-        List<Tab> ord = orderedTabs();
-        int idx = currentTabIndex();
-        int ni = idx + dir;
-        return idx >= 0 && ni >= 0 && ni < ord.size();
+    /** Пейджеру можно листать жестом: не в правке, не на слайдере, не под оверлеем/шторкой. */
+    private void updatePagerInput() {
+        if (pager == null) return;
+        boolean enabled = !editMode && !seekTouch && !automationEditorOpen
+                && overlay.getVisibility() != VISIBLE && !drawerOpen;
+        if (pager.isUserInputEnabled() != enabled) pager.setUserInputEnabled(enabled);
     }
 
-    private void dragSwipeTo(float dx) {
-        int dir = dx < 0 ? 1 : -1;
-        if (!neighborExists(dir)) {
-            // у края списка — упругое сопротивление, без соседней страницы
-            scroll.setTranslationX(dx * 0.25f);
-            return;
+    /** Показать/убрать аппаратный слой у видимых страниц (кэш-текстура на время свайпа). */
+    private void setPagerLayers(boolean hw) {
+        if (pager == null || pagerAdapter == null) return;
+        // На реальных устройствах аппаратный слой у страниц на время жеста даёт ~5 мс/кадр.
+        // На эмуляторах (виртуализированный GPU) большие текстуры, наоборот, тормозят:
+        // там можно отключить: adb shell settings put global hamsterd_hw_layers 0
+        boolean useHw = hw && android.provider.Settings.Global.getInt(
+                ctx.getContentResolver(), "hamsterd_hw_layers", 1) != 0;
+        int cur = pager.getCurrentItem();
+        for (int i = cur - 1; i <= cur + 1; i++) {
+            PageVH vh = holderFor(i);
+            if (vh == null) continue;
+            int lt = useHw ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
+            if (vh.itemView.getLayerType() != lt) vh.itemView.setLayerType(lt, null);
         }
-        int w = Math.max(1, getWidth());
-        if (peekScroll == null || peekDir != dir) preparePeek(dir);
-        scroll.setTranslationX(dx);
-        if (peekScroll != null) peekScroll.setTranslationX(dx + dir * w);
     }
+
+    private PageVH holderFor(int pos) {
+        if (pager == null || pos < 0 || pager.getChildCount() == 0) return null;
+        View child = pager.getChildAt(0);
+        if (!(child instanceof RecyclerView)) return null;
+        RecyclerView.ViewHolder vh = ((RecyclerView) child).findViewHolderForAdapterPosition(pos);
+        return vh instanceof PageVH ? (PageVH) vh : null;
+    }
+
+    /** Пейджер остановился (после свайпа/перехода): обновить ссылку на скролл и дозаполнить страницы. */
+    private void onPagerIdle() {
+        scheduleIdleRebuild();
+    }
+
 
     /**
-     * Рендерит соседнюю вкладку в отдельный контейнер (peekContent) — реальную страницу,
-     * которая едет рядом с текущей. Ничего не меняет во вкладках/состоянии экрана.
+     * Пересобрать в простое (IdleHandler) текущую/соседние страницы, если данные модели
+     * изменились. Во время жеста/анимации не вызывается (main looper занят кадрами),
+     * поэтому свайпы не ловят сборку тяжёлых страниц. Тяжёлые страницы собираются
+     * по одной с паузой 60 мс, чтобы не блокировать UI-поток длинным рывком.
      */
-    private boolean preparePeek(int dir) {
-        List<Tab> ord = orderedTabs();
-        int idx = currentTabIndex();
-        int ni = idx + dir;
-        if (idx < 0 || ni < 0 || ni >= ord.size()) { removePeek(); return false; }
-        Tab nt = ord.get(ni);
-        if (peekScroll != null && peekDir == dir && nt.key != null && nt.key.equals(peekKey)) return true;
-        removePeek();
-        if (scroll.getWidth() <= 0 || scroll.getHeight() <= 0) return false;
-
-        ScrollView sv = new ScrollView(ctx);
-        sv.setFillViewport(true);
-        sv.setBackgroundColor(Ui.BG);
-        LinearLayout lay = new LinearLayout(ctx);
-        lay.setOrientation(LinearLayout.VERTICAL);
-        lay.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 20));
-        sv.addView(lay, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // рендерим соседнюю вкладку в этот контейнер, не меняя экран
-        LinearLayout savedContent = content;
-        List<Entry> savedGrid = currentGrid;
-        String savedCfg = currentConfigKey;
-        int savedType = currentTabType;
-        content = lay;
-        try {
-            buildTabs();
-            addTabTitle(nt);
-            if (nt.type == Tab.DASHBOARD) buildDashboard(nt);
-            else if (nt.type == Tab.INSTANCE) buildInstance(nt);
-            else if (nt.type == Tab.RECORDER) buildRecorder();
-            else if (nt.type == Tab.AUTOMATION) buildAutomations(nt);
-            else buildSettings();
-        } catch (Exception ignored) { }
-        content = savedContent;
-        currentGrid = savedGrid;
-        currentConfigKey = savedCfg;
-        currentTabType = savedType;
-
-        int[] loc = new int[2];
-        scroll.getLocationInWindow(loc);
-        int[] mloc = new int[2];
-        getLocationInWindow(mloc);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(scroll.getWidth(), scroll.getHeight());
-        lp.leftMargin = loc[0] - mloc[0];
-        lp.topMargin = loc[1] - mloc[1];
-        addView(sv, lp);
-        sv.setTranslationX(dir * scroll.getWidth());
-        peekScroll = sv;
-        peekContent = lay;
-        peekDir = dir;
-        peekKey = nt.key;
-        return true;
-    }
-
-    private void removePeek() {
-        if (peekScroll != null) {
-            ViewParent par = peekScroll.getParent();
-            if (par instanceof ViewGroup) ((ViewGroup) par).removeView(peekScroll);
-        }
-        peekScroll = null;
-        peekContent = null;
-        peekDir = 0;
-        peekKey = null;
-    }
-
-    private void finishSwipe(android.view.MotionEvent ev) {
-        float dx = ev.getX() - pgDownX;
-        long dt = Math.max(1, ev.getEventTime() - (long) pgLastT);
-        float vx = (ev.getX() - pgLastX) / dt * 1000f; // px/s
-        int w = Math.max(1, getWidth());
-        int dir = dx < 0 ? 1 : -1;
-        boolean fling = Math.abs(vx) > 700f && (vx < 0) == (dx < 0);
-        boolean far = Math.abs(dx) > Math.min(Ui.dp(ctx, 90), w * 0.2f);
-        if ((far || fling) && Math.abs(dx) > Ui.dp(ctx, 20) && neighborExists(dir)) {
-            startSwitchWithPeek(dir, dx);
-        } else {
-            animateSwipeBack();
-        }
-    }
-
-    private void animateSwipeBack() {
-        final int w = Math.max(1, getWidth());
-        float sx = scroll.getTranslationX();
-        final int dir = sx < 0 ? 1 : -1;
-        final ScrollView pk = peekScroll;
-        scroll.animate().translationX(0f).setDuration(170)
-                .withEndAction(() -> { swipeBusy = false; }).start();
-        if (pk != null) {
-            pk.animate().translationX(dir * w).setDuration(170).start();
-            postDelayed(() -> { if (peekScroll == pk) removePeek(); }, 230);
-        }
-    }
-
-    private void startSwitchWithPeek(final int dir, final float dx) {
-        final int w = Math.max(1, getWidth());
-        if (peekScroll == null || peekDir != dir) preparePeek(dir);
-        final ScrollView pk = peekScroll;
-        final String targetKey = peekKey;
-        if (pk == null || targetKey == null) { animateSwipeBack(); return; }
-        scroll.animate().cancel();
-        pk.animate().cancel();
-        float t = dir > 0 ? -dx : dx;
-        if (t < 0) t = 0;
-        if (t > w) t = w;
-        final float T0 = t;
-        scroll.setTranslationX(dir > 0 ? -T0 : T0);
-        pk.setTranslationX(dir > 0 ? (w - T0) : (T0 - w));
-        android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(T0, (float) w);
-        va.setDuration((long) (160 + 140L * (w - T0) / w));
-        va.setInterpolator(new android.view.animation.DecelerateInterpolator());
-        va.addUpdateListener(a -> {
-            float T = (Float) a.getAnimatedValue();
-            scroll.setTranslationX(dir > 0 ? -T : T);
-            pk.setTranslationX(dir > 0 ? (w - T) : (T - w));
+    private void scheduleIdleRebuild() {
+        if (idleRebuildPosted) return;
+        idleRebuildPosted = true;
+        android.os.Looper.myQueue().addIdleHandler(() -> {
+            idleRebuildPosted = false;
+            idleRebuildStep();
+            return false;
         });
-        va.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator a) {
-                // переход: новый контент под соседней страницей, фиксируем вкладку и убираем соседа
-                swipeBusy = false;      // важно: снять ДО setTab, иначе refresh отложится и кадр покажет старую страницу
-                setTab(targetKey);
-                scroll.setTranslationX(0f);
-                removePeek();
+    }
+
+    private boolean idleBlocked() {
+        return pager == null || pagerAdapter == null
+                || pagerScrollState != ViewPager2.SCROLL_STATE_IDLE
+                || drawerOpen || overlay.getVisibility() == VISIBLE || pointerDown;
+    }
+
+    private void idleRebuildStep() {
+        if (idleBlocked()) return;
+        // держим соседей заранее (как offscreenPageLimit), чтобы свайп не собирал страницу
+        if (pager.getOffscreenPageLimit() != 1) pager.setOffscreenPageLimit(1);
+        int cur = pager.getCurrentItem();
+        int n = pagerAdapter.getItemCount();
+        long now = System.currentTimeMillis();
+        Set<String> keep = new HashSet<>();
+        List<Tab> todo = new ArrayList<>();
+        for (int i = Math.max(0, cur - 2); i <= Math.min(n - 1, cur + 2); i++) {
+            Tab t = pagerAdapter.pages.get(i);
+            if (t == null || t.key == null) continue;
+            keep.add(t.key);
+            CachedPage cp = pageCache.get(t.key);
+            boolean need = cp == null;
+            if (cp != null && cp.gen != dataGen) {
+                if (i == cur) need = true;
+                // соседей на слабых телефонах обновляем не чаще раза в 1.2 с
+                else if (Math.abs(i - cur) == 1 && now - cp.builtAt >= 1200) need = true;
             }
-        });
-        va.start();
+            if (need) todo.add(t);
+        }
+        pageCache.keySet().retainAll(keep);
+        if (!todo.isEmpty()) cachedPage(todo.get(0), true);
+        // прикреплённые страницы, для которых кэш уже свежий, перебиндить из кэша
+        // (во время свайпа/анимации cachedPage берёт кэш как есть, без сборки)
+        for (int i = Math.max(0, cur - 1); i <= Math.min(n - 1, cur + 1); i++) {
+            PageVH vh = holderFor(i);
+            if (vh == null || vh.builtGen == dataGen) continue;
+            Tab pt = pagerAdapter.pages.get(i);
+            CachedPage cp2 = pt == null ? null : pageCache.get(pt.key);
+            if (cp2 != null && cp2.gen == dataGen) pagerAdapter.notifyItemChanged(i);
+        }
+        if (todo.size() > 1) postDelayed(this::scheduleIdleRebuild, 60);
+    }
+
+    private int indexOfKey(List<Tab> list, String key) {
+        if (key == null) return -1;
+        for (int i = 0; i < list.size(); i++) if (key.equals(list.get(i).key)) return i;
+        return -1;
+    }
+
+    /** Синхронизировать страницы пейджера со списком вкладок и текущей вкладкой. */
+    private void syncPager() {
+        if (pagerAdapter == null) return;
+        List<Tab> ord = orderedTabs();
+        Tab cur = currentTab();
+        String curKey = cur == null ? null : cur.key;
+        boolean same = pagerAdapter.sameKeys(ord);
+        syncingPager = true;
+        try {
+            if (!same) {
+                pagerAdapter.setPages(ord);
+                int idx = indexOfKey(ord, curKey);
+                if (idx < 0) idx = 0;
+                if (pager.getCurrentItem() != idx) pager.setCurrentItem(idx, false);
+            } else {
+                pagerAdapter.updatePages(ord);
+                int idx = indexOfKey(ord, curKey);
+                if (idx >= 0 && pager.getCurrentItem() != idx) pager.setCurrentItem(idx, false);
+            }
+        } finally {
+            syncingPager = false;
+        }
+        updatePagerInput();
     }
 
     private int currentTabIndex() {
@@ -615,14 +623,173 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         return out;
     }
 
-    private boolean switchTabBySwipe(int dir) {
-        List<Tab> ord = orderedTabs();
-        if (ord.isEmpty()) return false;
-        int idx = currentTabIndex();
-        int ni = idx + dir;
-        if (idx < 0 || ni < 0 || ni >= ord.size() || ni == idx) return false;
-        setTab(ord.get(ni).key);
-        return true;
+    /** Страница пейджера: ScrollView (контейнер содержимого подставляется из кэша). */
+    private final class PageVH extends RecyclerView.ViewHolder {
+        final ScrollView scrollView;
+        String key;
+        int builtGen = -1;
+
+        PageVH(ScrollView sv) {
+            super(sv);
+            this.scrollView = sv;
+        }
+    }
+
+    /** Готовая (построенная) страница в кэше: при свайпе только прикрепляется, без пересборки. */
+    private static final class CachedPage {
+        int gen;
+        long builtAt;
+        LinearLayout view;
+    }
+
+    private final Map<String, CachedPage> pageCache = new HashMap<>();
+
+    private LinearLayout newPageContainer() {
+        LinearLayout lay = new LinearLayout(ctx);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 8), Ui.dp(ctx, 20));
+        lay.setOnTouchListener((v, ev) -> {
+            int a = ev.getActionMasked();
+            if (a == android.view.MotionEvent.ACTION_DOWN) {
+                pointerDown = true;
+                pointerDownAt = System.currentTimeMillis();
+            } else if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) {
+                pointerDown = false;
+            }
+            return false;
+        });
+        return lay;
+    }
+
+    /**
+     * Взять готовую страницу из кэша или построить её (в переданный контейнер).
+     * Сборка тяжёлых страниц (инстансы с десятками плиток) уходит в простой
+     * (IdleHandler) и не попадает в жест свайпа.
+     */
+    private CachedPage cachedPage(Tab t, boolean force) {
+        CachedPage cp = pageCache.get(t.key);
+        // во время жеста/анимации не собираем страницы: берём даже чуть устаревший кэш,
+        // свежесть догоним в простое (scheduleIdleRebuild) сразу после остановки пейджера
+        if (cp != null && !force && (cp.gen == dataGen || pagerScrollState != ViewPager2.SCROLL_STATE_IDLE)) return cp;
+        LinearLayout lay = newPageContainer();
+        buildContentView(lay, t);
+        cp = new CachedPage();
+        cp.gen = dataGen;
+        cp.builtAt = System.currentTimeMillis();
+        cp.view = lay;
+        pageCache.put(t.key, cp);
+        return cp;
+    }
+
+    private final class PageAdapter extends RecyclerView.Adapter<PageVH> {
+        final List<Tab> pages = new ArrayList<>();
+
+        boolean sameKeys(List<Tab> ord) {
+            if (pages.size() != ord.size()) return false;
+            for (int i = 0; i < ord.size(); i++) {
+                String a = pages.get(i).key, b = ord.get(i).key;
+                if (a == null ? b != null : !a.equals(b)) return false;
+            }
+            return true;
+        }
+
+        /** Тот же набор ключей, но свежие объекты вкладок. */
+        void updatePages(List<Tab> ord) {
+            if (sameKeys(ord)) {
+                pages.clear();
+                pages.addAll(ord);
+            }
+        }
+
+        void setPages(List<Tab> ord) {
+            pages.clear();
+            pages.addAll(ord);
+            notifyDataSetChanged();
+        }
+
+        @Override
+        public int getItemCount() {
+            return pages.size();
+        }
+
+        @Override
+        public PageVH onCreateViewHolder(ViewGroup parent, int viewType) {
+            ScrollView sv = new ScrollView(ctx);
+            sv.setFillViewport(true);
+            sv.setBackgroundColor(Ui.BG);
+            sv.setLayoutParams(new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            return new PageVH(sv);
+        }
+
+        @Override
+        public void onBindViewHolder(PageVH h, int position) {
+            if (position < 0 || position >= pages.size()) return;
+            Tab t = pages.get(position);
+            h.key = t.key;
+            int prevY = h.scrollView.getScrollY();
+            CachedPage cp = cachedPage(t, false);
+            ViewParent par = cp.view.getParent();
+            if (par instanceof ViewGroup) ((ViewGroup) par).removeView(cp.view);
+            if (h.scrollView.getChildCount() > 0) h.scrollView.removeAllViews();
+            h.scrollView.addView(cp.view, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            h.builtGen = cp.gen;
+            if (prevY > 0) {
+                final ScrollView sv = h.scrollView;
+                final int y = prevY;
+                sv.post(() -> {
+                    if (sv.getScrollY() != y) sv.scrollTo(0, y);
+                });
+            }
+        }
+    }
+
+    /**
+     * Построить содержимое вкладки в контейнер. Поля состояния «текущей» страницы
+     * (currentGrid/currentConfigKey/currentTabType) при сборке соседней страницы
+     * сохраняются и восстанавливаются.
+     */
+    private void buildContentView(LinearLayout target, Tab t) {
+        boolean isCurrent = t != null && t.key != null && t.key.equals(currentKeyNow());
+        LinearLayout savedContent = content;
+        List<Entry> savedGrid = currentGrid;
+        String savedCfg = currentConfigKey;
+        int savedType = currentTabType;
+        boolean savedEdit = editMode;
+        content = target;
+        if (!isCurrent) editMode = false;
+        try {
+            target.removeAllViews();
+            boolean hasData = !client.model.services.isEmpty()
+                    || (client.model.dashboards != null && client.model.dashboards.length() > 0);
+            if (!hasData && client.state() != HomedClient.ST_CONNECTED) {
+                addHint(client.state() == HomedClient.ST_AUTH_FAILED ? "Требуется вход в HOMEd" : "Подключение к серверу HOMEd…");
+            } else if (t != null) {
+                currentTabType = t.type;
+                addTabTitle(t);
+                if (t.type == Tab.DASHBOARD) buildDashboard(t);
+                else if (t.type == Tab.INSTANCE) buildInstance(t);
+                else if (t.type == Tab.RECORDER) buildRecorder();
+                else if (t.type == Tab.AUTOMATION) buildAutomations(t);
+                else buildSettings();
+            }
+        } catch (Exception e) {
+            Log.d("HOMEd", "buildContentView err " + e);
+        }
+        content = savedContent;
+        editMode = savedEdit;
+        if (!isCurrent) {
+            currentGrid = savedGrid;
+            currentConfigKey = savedCfg;
+            currentTabType = savedType;
+        }
+    }
+
+    /** Ключ текущей вкладки (с учётом правила «первая не-настройки, пока пользователь не выбирал»). */
+    private String currentKeyNow() {
+        Tab t = currentTab();
+        return t == null ? null : t.key;
     }
 
     /** Точка касания (экранные координаты) попадает на SeekBar (слайдер)? — тогда свайп не листает вкладки. */
@@ -735,13 +902,36 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     }
 
     public void setTab(String key) {
+        if (key == null) return;
         if (key.equals(currentTabKey) && userPickedTab) return;
         userPickedTab = true;
         currentTabKey = key;
         editMode = false;
         closeChart();
-        scroll.scrollTo(0, 0);
-        refresh(false);
+        if (pagerAdapter == null) { refresh(false); return; }
+        int idx = indexOfKey(pagerAdapter.pages, key);
+        if (idx < 0) {
+            buildTabs();
+            syncPager();
+            idx = indexOfKey(pagerAdapter.pages, key);
+        }
+        boolean fresh = false;
+        if (idx >= 0) {
+            syncingPager = true;
+            try {
+                if (pager.getCurrentItem() != idx) pager.setCurrentItem(idx, false);
+            } finally {
+                syncingPager = false;
+            }
+            PageVH vh = holderFor(idx);
+            if (vh != null) {
+                vh.scrollView.scrollTo(0, 0);
+                fresh = vh.builtGen == dataGen;
+            }
+        }
+        buildMenus();
+        updatePagerInput();
+        if (!fresh) refresh(false);
     }
 
     private void buildMenus() {
@@ -873,6 +1063,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         Tab c = currentTab();
         if (c == null || (c.type != Tab.INSTANCE && c.type != Tab.DASHBOARD)) return;
         editMode = isGuest() ? false : !editMode;
+        updatePagerInput();
         refresh(false);
     }
 
@@ -933,33 +1124,21 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     }
 
     public void refresh(boolean keepScroll) {
-        if (swipeBusy || pgCaptured || (pointerDown && System.currentTimeMillis() - pointerDownAt < 2000)
+        if (pagerScrollState != ViewPager2.SCROLL_STATE_IDLE || edgeCaptured
+                || (pointerDown && System.currentTimeMillis() - pointerDownAt < 2000)
                 || System.currentTimeMillis() < Controls.interactingUntil) {
             postDelayed(() -> refresh(keepScroll), 350);
             return;
         }
+        dataGen++;
         buildTabs();
-        Tab t = currentTab();
+        syncPager();
         buildMenus();
-        int y = scroll.getScrollY();
-        content.removeAllViews();
-        currentGrid = null;
-        currentConfigKey = null;
-        currentTabType = -1;
-        boolean hasData = !client.model.services.isEmpty()
-                || (client.model.dashboards != null && client.model.dashboards.length() > 0);
-        if (!hasData && client.state() != HomedClient.ST_CONNECTED) {
-            addHint(client.state() == HomedClient.ST_AUTH_FAILED ? "Требуется вход в HOMEd" : "Подключение к серверу HOMEd…");
-        } else if (t != null) {
-            currentTabType = t.type;
-            addTabTitle(t);
-            if (t.type == Tab.DASHBOARD) buildDashboard(t);
-            else if (t.type == Tab.INSTANCE) buildInstance(t);
-            else if (t.type == Tab.RECORDER) buildRecorder();
-            else if (t.type == Tab.AUTOMATION) buildAutomations(t);
-            else buildSettings();
+        if (pagerAdapter != null && pagerAdapter.getItemCount() > 0) {
+            int pos = pager.getCurrentItem();
+            if (pos >= 0 && pos < pagerAdapter.getItemCount()) pagerAdapter.notifyItemChanged(pos);
         }
-        if (keepScroll) scroll.postDelayed(() -> scroll.scrollTo(0, y), 80);
+        scheduleIdleRebuild();
     }
 
     // ------------------------------------------------------------------ общие helpers
@@ -1618,6 +1797,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         overlay.removeAllViews();
         overlay.setVisibility(VISIBLE);
         automationEditorOpen = true;
+        updatePagerInput();
         View v = AutomationEditor.buildDetail(ctx, client, s, a, new AutomationEditor.DetailHost() {
             @Override public void edit() { openVisualEditor(s, a); }
             @Override public void duplicate() {
@@ -1780,6 +1960,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         overlay.removeAllViews();
         overlay.setVisibility(VISIBLE);
         automationEditorOpen = true;
+        updatePagerInput();
         View v = AutomationEditor.build(ctx, client, s, a, () -> {
             closeOverlay();
             refresh(false);
@@ -1791,6 +1972,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         automationEditorOpen = false;
         overlay.removeAllViews();
         overlay.setVisibility(GONE);
+        updatePagerInput();
     }
 
     private void openAutomationEditor(final Model.Service s, final JSONObject a) {
@@ -2167,6 +2349,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     private void showChartOverlay() {
         overlay.removeAllViews();
         overlay.setVisibility(VISIBLE);
+        updatePagerInput();
 
         LinearLayout col = new LinearLayout(ctx);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -2441,6 +2624,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         chartStats = null;
         overlay.removeAllViews();
         overlay.setVisibility(GONE);
+        updatePagerInput();
     }
 
     public boolean handleBack() {
@@ -3040,6 +3224,10 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         blp.rightMargin = Ui.dp(ctx, 4);
         content.addView(btns, blp);
 
+        // ---- плитки в системной шторке (Quick Settings) + плашка переключателей ----
+        buildQsTilesSection();
+        buildShadePanelSection();
+
         // ---- обновление приложения с GitHub Releases ----
         addSection("Обновление приложения");
         LinearLayout appCard = card();
@@ -3252,6 +3440,411 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                     refresh(true);
                 })
                 .setNegativeButton("Отмена", null).show();
+    }
+
+    // ------------------------------------------------------------------ плитки в шторке (Quick Settings)
+
+    private static final String[] QS_TILE_CLASSES = {
+            "ru.community.homed.HomedTile1", "ru.community.homed.HomedTile2",
+            "ru.community.homed.HomedTile3", "ru.community.homed.HomedTile4"};
+
+    private boolean qsScrollPending = false;
+
+    /** Открыть настройки сразу на разделе «Плитки в шторке» (из плитки шторки / по пушу и т.п.). */
+    public void openQsSection() {
+        if (isGuest()) return;
+        setTab("settings");
+        qsScrollPending = true;
+        postDelayed(this::scrollToQsSection, 600);
+    }
+
+    private void scrollToQsSection() {
+        if (pager == null) return;
+        PageVH vh = holderFor(pager.getCurrentItem());
+        if (vh == null) { postDelayed(this::scrollToQsSection, 300); return; }
+        ViewGroup contentView = vh.scrollView.getChildCount() > 0 && vh.scrollView.getChildAt(0) instanceof ViewGroup
+                ? (ViewGroup) vh.scrollView.getChildAt(0) : null;
+        if (contentView == null) { postDelayed(this::scrollToQsSection, 300); return; }
+        View target = contentView.findViewWithTag("qs_section");
+        if (target == null) {
+            // страница ещё не перестроилась на «Настройки» — подождём
+            postDelayed(this::scrollToQsSection, 300);
+            return;
+        }
+        qsScrollPending = false;
+        int y = 0;
+        View v = target;
+        while (v != null && v != contentView) {
+            y += v.getTop();
+            android.view.ViewParent par = v.getParent();
+            v = par instanceof View ? (View) par : null;
+        }
+        vh.scrollView.scrollTo(0, Math.max(0, y - Ui.dp(ctx, 8)));
+    }
+
+    private void buildQsTilesSection() {
+        if (android.os.Build.VERSION.SDK_INT < 24 || isGuest()) return;
+        addSection("Плитки в шторке");
+        if (content.getChildCount() > 0) content.getChildAt(content.getChildCount() - 1).setTag("qs_section");
+        LinearLayout qsCard = card();
+        for (int slot = 1; slot <= QsTiles.SLOTS; slot++) {
+            String key = QsTiles.keyOf(ctx, slot);
+            boolean bound = key != null && !key.isEmpty();
+            String title = bound ? QsTiles.titleOf(ctx, slot) : "";
+            if (title == null || title.isEmpty()) title = bound ? "назначен" : "выбрать ›";
+            else title = title + "  ›";
+            addQsSlotRow(qsCard, "Плитка " + slot, title, bound, slot);
+        }
+        addCard(qsCard);
+    }
+
+    private void addQsSlotRow(LinearLayout card, String label, String value, boolean bound, final int slot) {
+        if (card.getChildCount() > 0) {
+            View line = new View(ctx);
+            line.setBackgroundColor(0xFF232B36);
+            LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            lp.leftMargin = Ui.dp(ctx, 12);
+            lp.rightMargin = Ui.dp(ctx, 12);
+            card.addView(line, lp);
+        }
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Ui.dp(ctx, 12);
+        row.setPadding(pad, Ui.dp(ctx, 11), pad, Ui.dp(ctx, 11));
+        row.addView(Ui.tv(ctx, label, 14, Ui.MUTED, false), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (bound) {
+            android.widget.ImageView ic = new android.widget.ImageView(ctx);
+            ic.setImageResource(ShadePanel.iconRes(QsTiles.iconOfCh(ctx, slot)));
+            ic.setColorFilter(ShadePanel.iconOnColor(QsTiles.iconOfCh(ctx, slot)));
+            LinearLayout.LayoutParams ilp = Ui.lp(Ui.dp(ctx, 20), Ui.dp(ctx, 20));
+            ilp.rightMargin = Ui.dp(ctx, 6);
+            row.addView(ic, ilp);
+        }
+        TextView v = Ui.tv(ctx, value, 14, Ui.ACCENT, bound);
+        v.setGravity(Gravity.END);
+        row.addView(v);
+        row.setOnClickListener(view -> openQsSlotDialog(slot));
+        card.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void openQsSlotDialog(final int slot) {
+        String key = QsTiles.keyOf(ctx, slot);
+        boolean bound = key != null && !key.isEmpty();
+        String title = QsTiles.titleOf(ctx, slot);
+        String titleText = bound && title != null && !title.isEmpty() ? ": " + title : "";
+        final List<String> items = new ArrayList<>();
+        items.add(bound ? "Сменить переключатель" : "Выбрать переключатель");
+        if (bound) items.add("Сменить иконку");
+        items.add("Добавить плитку в шторку");
+        if (bound) items.add("Убрать переключатель");
+        new AlertDialog.Builder(ctx)
+                .setTitle("Плитка " + slot + titleText)
+                .setItems(items.toArray(new String[0]), (d, w) -> {
+                    String a = items.get(w);
+                    if (a.startsWith("Добавить")) requestAddQsTile(slot);
+                    else if (a.startsWith("Убрать")) { QsTiles.unbind(ctx, slot); refresh(true); }
+                    else if (a.startsWith("Сменить иконку")) openQsIconDialog(slot, false);
+                    else pickQsEntity(slot);
+                })
+                .show();
+    }
+
+    private interface OnTogglePicked { void picked(Tile.Card c); }
+
+    private void pickQsEntity(final int slot) {
+        pickToggleCard("Переключатель для плитки " + slot, c -> bindQsSlot(slot, c));
+    }
+
+    private void pickPanelEntity(final int slot) {
+        pickToggleCard("Переключатель для ячейки " + slot, c -> bindPanelSlot(slot, c));
+    }
+
+    private void pickToggleCard(final String dlgTitle, final OnTogglePicked cb) {
+        final List<Tile.Card> cand = new ArrayList<>();
+        final Set<String> seen = new HashSet<>();
+        for (Tile.Card c : allCardsUniversal()) {
+            if (c == null || c.key == null || !Tile.isToggle(c)) continue;
+            if (seen.add(c.key)) cand.add(c);
+        }
+        if (cand.isEmpty()) {
+            new AlertDialog.Builder(ctx).setTitle("Переключатели")
+                    .setMessage("В HOMEd не найдено переключателей (свет, розетки, выключатели).")
+                    .setPositiveButton("OK", null).show();
+            return;
+        }
+        final List<String> labels = new ArrayList<>();
+        for (Tile.Card c : cand) labels.add(Tile.title(c, client.model));
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(ctx, 16), Ui.dp(ctx, 4), Ui.dp(ctx, 16), 0);
+        EditText search = new EditText(ctx);
+        search.setHint("Поиск по названию…");
+        search.setHintTextColor(Ui.MUTED);
+        search.setTextColor(Ui.TEXT);
+        search.setTextSize(15);
+        search.setSingleLine(true);
+        search.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 10), Ui.dp(ctx, 12), Ui.dp(ctx, 10));
+        search.setBackground(Ui.bgStroke(Ui.FIELD, 0xFF2C3542, 10, 1, ctx));
+        box.addView(search);
+        ScrollView sv = new ScrollView(ctx);
+        LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+        final List<View> rows = new ArrayList<>();
+        final List<String> hay = new ArrayList<>();
+        final AlertDialog[] dlg = new AlertDialog[1];
+        for (int i = 0; i < cand.size(); i++) {
+            final Tile.Card c = cand.get(i);
+            TextView row = Ui.tv(ctx, labels.get(i), 15, Ui.TEXT, false);
+            row.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 11), Ui.dp(ctx, 8), Ui.dp(ctx, 11));
+            row.setOnClickListener(v -> {
+                if (dlg[0] != null) dlg[0].dismiss();
+                cb.picked(c);
+            });
+            rows.add(row);
+            hay.add(labels.get(i).toLowerCase(Locale.getDefault()));
+            list.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        sv.addView(list);
+        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ctx, 360));
+        slp.topMargin = Ui.dp(ctx, 8);
+        box.addView(sv, slp);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) { }
+            @Override public void onTextChanged(CharSequence s, int st, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                String q = s.toString().trim().toLowerCase(Locale.getDefault());
+                for (int i = 0; i < rows.size(); i++) {
+                    rows.get(i).setVisibility(q.isEmpty() || hay.get(i).contains(q) ? VISIBLE : GONE);
+                }
+            }
+        });
+        dlg[0] = new AlertDialog.Builder(ctx)
+                .setTitle(dlgTitle + " (" + cand.size() + ")")
+                .setView(box)
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    // ---- плашка-уведомление с несколькими переключателями ----
+
+    private void showDeviceControlsHelp() {
+        new AlertDialog.Builder(ctx)
+                .setTitle("Пульт устройств Android")
+                .setMessage("Android 11+: Настройки телефона → Уведомления и строка состояния → «Управление устройствами» (Device controls) → включить и выбрать HAMSTERd.\n\n"
+                        + "В пульте используются те же 8 ячеек, что и в плашке. На Android 14+ у ячейки есть «Добавить в пульт устройств» — система сама предложит добавить.")
+                .setPositiveButton("OK", null)
+                .show();
+    }
+
+    private void buildShadePanelSection() {
+        if (android.os.Build.VERSION.SDK_INT < 24 || isGuest()) return;
+        addSection("Плашка в шторке");
+        LinearLayout pCard = card();
+        final boolean enabled = ShadePanel.isEnabled(ctx);
+        addSettingLine(pCard, "Плашка в уведомлениях", enabled ? "включена" : "выключена",
+                enabled ? Ui.GREEN : Ui.MUTED);
+        // делаем строку кликабельной: переключаем плашку
+        if (pCard.getChildCount() > 0) {
+            View last = pCard.getChildAt(pCard.getChildCount() - 1);
+            last.setClickable(true);
+            last.setOnClickListener(v -> toggleShadePanel());
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            addSettingLine(pCard, "Пульт устройств Android", "эти же ячейки ›", Ui.ACCENT);
+            if (pCard.getChildCount() > 0) {
+                View last = pCard.getChildAt(pCard.getChildCount() - 1);
+                last.setClickable(true);
+                last.setOnClickListener(v -> showDeviceControlsHelp());
+            }
+        }
+        for (int slot = 1; slot <= QsTiles.PANEL_SLOTS; slot++) {
+            int ch = QsTiles.PANEL_BASE + slot;
+            boolean bound = QsTiles.hasBindingCh(ctx, ch);
+            String title = QsTiles.titleOfCh(ctx, ch);
+            if (title == null || title.isEmpty()) title = bound ? "назначен" : "выбрать ›";
+            else title = title + "  ›";
+            addPanelSlotRow(pCard, "Ячейка " + slot, title, bound, slot);
+        }
+        addCard(pCard);
+    }
+
+    private void toggleShadePanel() {
+        boolean en = ShadePanel.isEnabled(ctx);
+        if (!en && !Push.canPost(ctx)) {
+            Push.requestEnable(ctx);
+            android.widget.Toast.makeText(ctx,
+                    "Разрешите уведомления для HAMSTERd — потом включите плашку",
+                    android.widget.Toast.LENGTH_LONG).show();
+            refresh(true);
+            return;
+        }
+        ShadePanel.setEnabled(ctx, !en);
+        refresh(true);
+    }
+
+    private void addPanelSlotRow(LinearLayout card, String label, String value, boolean bound, final int slot) {
+        if (card.getChildCount() > 0) {
+            View line = new View(ctx);
+            line.setBackgroundColor(0xFF232B36);
+            LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            lp.leftMargin = Ui.dp(ctx, 12);
+            lp.rightMargin = Ui.dp(ctx, 12);
+            card.addView(line, lp);
+        }
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Ui.dp(ctx, 12);
+        row.setPadding(pad, Ui.dp(ctx, 11), pad, Ui.dp(ctx, 11));
+        row.addView(Ui.tv(ctx, label, 14, Ui.MUTED, false), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        int ch = QsTiles.PANEL_BASE + slot;
+        if (bound) {
+            android.widget.ImageView ic = new android.widget.ImageView(ctx);
+            ic.setImageResource(ShadePanel.iconRes(QsTiles.iconOfCh(ctx, ch)));
+            ic.setColorFilter(ShadePanel.iconOnColor(QsTiles.iconOfCh(ctx, ch)));
+            LinearLayout.LayoutParams ilp = Ui.lp(Ui.dp(ctx, 20), Ui.dp(ctx, 20));
+            ilp.rightMargin = Ui.dp(ctx, 6);
+            row.addView(ic, ilp);
+        }
+        TextView v = Ui.tv(ctx, value, 14, Ui.ACCENT, bound);
+        v.setGravity(Gravity.END);
+        row.addView(v);
+        row.setOnClickListener(view -> openPanelSlotDialog(slot));
+        card.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void openPanelSlotDialog(final int slot) {
+        final int ch = QsTiles.PANEL_BASE + slot;
+        boolean bound = QsTiles.hasBindingCh(ctx, ch);
+        String title = QsTiles.titleOfCh(ctx, ch);
+        String titleText = bound && title != null && !title.isEmpty() ? ": " + title : "";
+        final List<String> items = new ArrayList<>();
+        items.add(bound ? "Сменить переключатель" : "Выбрать переключатель");
+        if (bound) items.add("Сменить иконку");
+        if (bound && android.os.Build.VERSION.SDK_INT >= 34) items.add("Добавить в пульт устройств");
+        if (bound) items.add("Убрать из плашки");
+        new AlertDialog.Builder(ctx)
+                .setTitle("Ячейка " + slot + titleText)
+                .setItems(items.toArray(new String[0]), (d, w) -> {
+                    String a = items.get(w);
+                    if (a.startsWith("Убрать")) {
+                        QsTiles.unbindCh(ctx, ch);
+                        ShadePanel.refresh(ctx);
+                        refresh(true);
+                    } else if (a.startsWith("Добавить в пульт")) {
+                        HomedControlsService.suggestControl(ctx, slot);
+                    } else if (a.startsWith("Сменить иконку")) {
+                        openPanelIconDialog(slot);
+                    } else {
+                        pickPanelEntity(slot);
+                    }
+                })
+                .show();
+    }
+
+    private void bindPanelSlot(final int slot, final Tile.Card c) {
+        if (c == null || c.key == null) return;
+        final int ch = QsTiles.PANEL_BASE + slot;
+        int other = QsTiles.slotOfKeyCh(ctx, c.key, QsTiles.PANEL_BASE, QsTiles.PANEL_SLOTS);
+        if (other > 0 && other != ch) QsTiles.unbindCh(ctx, other);
+        String title = Tile.title(c, client.model);
+        String icon = QsTiles.iconOfCh(ctx, ch);
+        if (icon == null || icon.isEmpty()) icon = "default";
+        QsTiles.bindCh(ctx, ch, c.key, title, Tile.isOn(c), icon);
+        ShadePanel.refresh(ctx);
+        refresh(true);
+        openPanelIconDialog(slot);
+    }
+
+    private void openPanelIconDialog(final int slot) {
+        final int ch = QsTiles.PANEL_BASE + slot;
+        if (!QsTiles.hasBindingCh(ctx, ch)) return;
+        final String[] labels = new String[ShadePanel.ICON_KEYS.length];
+        for (int i = 0; i < labels.length; i++) labels[i] = ShadePanel.ICON_LABELS[i];
+        int cur = ShadePanel.iconIndex(QsTiles.iconOfCh(ctx, ch));
+        new AlertDialog.Builder(ctx)
+                .setTitle("Иконка для ячейки " + slot)
+                .setSingleChoiceItems(labels, cur, (d, w) -> {
+                    if (w < 0 || w >= ShadePanel.ICON_KEYS.length) return;
+                    QsTiles.bindCh(ctx, ch, QsTiles.keyOfCh(ctx, ch), QsTiles.titleOfCh(ctx, ch),
+                            QsTiles.onOfCh(ctx, ch), ShadePanel.ICON_KEYS[w]);
+                    ShadePanel.refresh(ctx);
+                    refresh(true);
+                    d.dismiss();
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void bindQsSlot(final int slot, Tile.Card c) {
+        if (c == null || c.key == null) return;
+        int other = QsTiles.slotOfKey(ctx, c.key);
+        if (other > 0 && other != slot) QsTiles.unbind(ctx, other);
+        String title = Tile.title(c, client.model);
+        QsTiles.bind(ctx, slot, c.key, title, Tile.isOn(c));
+        refresh(true);
+        openQsIconDialog(slot, true);
+    }
+
+    private void openQsIconDialog(final int slot, final boolean askAdd) {
+        if (!QsTiles.hasBinding(ctx, slot)) return;
+        final String[] labels = new String[ShadePanel.ICON_KEYS.length];
+        for (int i = 0; i < labels.length; i++) labels[i] = ShadePanel.ICON_LABELS[i];
+        int cur = ShadePanel.iconIndex(QsTiles.iconOfCh(ctx, slot));
+        new AlertDialog.Builder(ctx)
+                .setTitle("Иконка для плитки " + slot)
+                .setSingleChoiceItems(labels, cur, (d, w) -> {
+                    d.dismiss();
+                    if (w < 0 || w >= ShadePanel.ICON_KEYS.length) return;
+                    QsTiles.bindCh(ctx, slot, QsTiles.keyOfCh(ctx, slot), QsTiles.titleOfCh(ctx, slot),
+                            QsTiles.onOfCh(ctx, slot), ShadePanel.ICON_KEYS[w]);
+                    refresh(true);
+                    if (askAdd) showAddTileDialog(slot);
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void showAddTileDialog(final int slot) {
+        new AlertDialog.Builder(ctx)
+                .setTitle("Плитка " + slot)
+                .setMessage("Назначен переключатель «" + QsTiles.titleOf(ctx, slot) + "».\nДобавить плитку в шторку?")
+                .setPositiveButton("Добавить в шторку", (d, w) -> requestAddQsTile(slot))
+                .setNegativeButton("Позже", null)
+                .show();
+    }
+
+    private void requestAddQsTile(final int slot) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                android.app.StatusBarManager sbm =
+                        (android.app.StatusBarManager) ctx.getSystemService(Context.STATUS_BAR_SERVICE);
+                String title = QsTiles.titleOf(ctx, slot);
+                if (title == null || title.isEmpty()) title = "HAMSTERd";
+                android.content.ComponentName cn =
+                        new android.content.ComponentName(ctx.getPackageName(), QS_TILE_CLASSES[slot - 1]);
+                android.graphics.drawable.Icon icon =
+                        android.graphics.drawable.Icon.createWithResource(ctx, R.drawable.ic_qs_tile);
+                if (sbm != null) {
+                    sbm.requestAddTileService(cn, title, icon, ctx.getMainExecutor(), result -> {
+                        int r = result == null ? -1 : result;
+                        String msg;
+                        if (r == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED) msg = "Плитка добавлена в шторку";
+                        else if (r == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) msg = "Плитка уже есть в шторке";
+                        else if (r == android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED) msg = "Плитка не добавлена";
+                        else msg = "Не удалось добавить плитку — добавьте вручную: шторка → Изменить";
+                        android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_SHORT).show();
+                    });
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.d("HOMEd", "requestAddTileService: " + t);
+            }
+        }
+        android.widget.Toast.makeText(ctx,
+                "Откройте шторку → «Изменить» и перетащите плитку HAMSTERd",
+                android.widget.Toast.LENGTH_LONG).show();
     }
 
     private LinearLayout card() {

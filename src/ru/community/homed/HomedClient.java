@@ -63,6 +63,9 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
     /** Активный (текущий) клиент — для отправки FCM-токена из сервиса/инициализации push. */
     public static volatile HomedClient active;
 
+    /** Не регистрировать push-токен и не пинговать агента (короткие служебные подключения, напр. плитки шторки). */
+    public volatile boolean quietPush = false;
+
     // состояние push-агента на homed (retained-топики homed/push/agent и homed/push/last_register)
     public volatile boolean pushAgentOnline = false;
     public volatile boolean pushAgentSeen = false;
@@ -173,8 +176,10 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
                 if (!running) break;
                 setState(ST_CONNECTED, null);
                 resubscribeAll();
-                sendPushToken(settings.fcmToken());
-                publish("push/ping", new JSONObject());
+                if (!quietPush) {
+                    sendPushToken(settings.fcmToken());
+                    publish("push/ping", new JSONObject());
+                }
                 startPinger();
                 ws.readLoop(); // блокирует до закрытия
             } catch (AuthException ae) {

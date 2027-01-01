@@ -16,7 +16,8 @@ REPOS = [
     "https://repo1.maven.org/maven2/",
 ]
 # Корень(и) зависимостей: group:artifact:version
-ROOTS = ["com.google.firebase:firebase-annotations:16.2.0", "com.google.firebase:firebase-messaging:23.4.1"]
+ROOTS = ["com.google.firebase:firebase-annotations:16.2.0", "com.google.firebase:firebase-messaging:23.4.1",
+         "androidx.viewpager2:viewpager2:1.0.0"]
 # Исключаем то, что не нужно для FCM (аналитика/крашлитика не подключаются)
 EXCLUDE = {
     "com.google.firebase:firebase-analytics",
@@ -85,22 +86,28 @@ def subst(v, props):
     return v
 
 
+def vver(v):
+    """Ключ сравнения версий вида 1.2.0 / 1.1.0-alpha01 (числа важнее суффиксов)."""
+    parts = re.split(r"[.\-+]", str(v))
+    key = []
+    for p in parts:
+        key.append((0, int(p)) if p.isdigit() else (1, p))
+    return key
+
+
 def resolve():
-    """BFS по зависимостям. Возвращает список (g,a,v,type)."""
-    seen = {}
-    order = []
+    """BFS по зависимостям; при конфликте версий побеждает СТАРШАЯ. Возвращает список row."""
+    seen = {}         # key -> row
     queue = []
     for r in ROOTS:
         g, a, v = r.split(":")
-        queue.append((g, a, v, "compile"))
+        queue.append((g, a, v))
     while queue:
-        g, a, v, scope = queue.pop(0)
-        if g + ":" + a in EXCLUDE:
+        g, a, v = queue.pop(0)
+        if g + ":" + a in EXCLUDE or v is None:
             continue
         key = (g, a)
-        if key in seen:
-            continue
-        if v is None:
+        if key in seen and vver(seen[key]["v"]) >= vver(v):
             continue
         base = "%s/%s/%s/%s-%s" % (g.replace(".", "/"), a, v, a, v)
         pom_path = base + ".pom"
@@ -115,24 +122,23 @@ def resolve():
         props.setdefault("project.version", v)
         props.setdefault("project.groupId", g)
         pkg = packaging if packaging in ("aar", "jar") else "jar"
-        row = {"g": g, "a": a, "v": v, "pkg": pkg, "base": base}
-        seen[key] = row
-        order.append(row)
+        row = seen.get(key)
+        if row is None:
+            row = {"g": g, "a": a, "v": v, "pkg": pkg, "base": base}
+            seen[key] = row
+        else:
+            row["v"], row["pkg"], row["base"] = v, pkg, base
         if pkg == "aar":
             try:
                 fetch(base + ".aar")
             except Exception as e:
                 print("WARN: нет AAR %s:%s:%s (%s)" % (g, a, v, e), file=sys.stderr)
-                seen.pop(key, None)
-                order.remove(row)
                 continue
         elif pkg == "jar":
             try:
                 fetch(base + ".jar")
             except Exception as e:
                 print("WARN: нет JAR %s:%s:%s (%s)" % (g, a, v, e), file=sys.stderr)
-                seen.pop(key, None)
-                order.remove(row)
                 continue
         for (dg, da, dv, sc, opt) in deps:
             if sc not in ("compile", "runtime"):
@@ -143,8 +149,8 @@ def resolve():
             if dv is None or "${" in str(dv):
                 continue
             # исключения из POM не разбираем — лишние артефакты не страшны
-            queue.append((dg, da, dv, sc))
-    return order
+            queue.append((dg, da, dv))
+    return list(seen.values())
 
 
 def main():
