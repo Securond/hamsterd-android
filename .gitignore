@@ -9,3 +9,5 @@ fcm-service-account.json
 third_party/
 __pycache__/
 *.pyc
+
+!push-agent/homed-service-push_*.apk
