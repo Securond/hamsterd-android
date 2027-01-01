@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "828012330989",
+    "project_id": "homed-android",
+    "storage_bucket": "homed-android.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:828012330989:android:071cb934197831c08b71e4",
+        "android_client_info": {
+          "package_name": "ru.community.homed"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAfvJb26ZJBCONkS1LJX3PFXIH-7lFoCeE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
