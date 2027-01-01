@@ -277,10 +277,26 @@ public class WsClient {
 
     public void close() {
         closed = true;
-        closeQuietly();
+        // Android: socket.close() на TLS-сокете делает сетевую операцию (close_notify),
+        // из главного потока это NetworkOnMainThreadException — кнопка «Переподключиться»
+        // и выход из приложения. Поэтому из UI-потока закрываем в фоне.
+        final Socket s = socket;
+        if (s == null) return;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            Thread t = new Thread(() -> closeSocket(s), "ws-close");
+            t.setDaemon(true);
+            t.start();
+        } else {
+            closeSocket(s);
+        }
+    }
+
+    private static void closeSocket(Socket s) {
+        try { s.close(); } catch (Throwable ignored) { }
     }
 
     private void closeQuietly() {
-        try { if (socket != null) socket.close(); } catch (IOException ignored) { }
+        Socket s = socket;
+        if (s != null) closeSocket(s);
     }
 }
