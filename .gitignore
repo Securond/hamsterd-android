@@ -1,0 +1,11 @@
+build/
+*.apk
+*.idsig
+*.keystore
+.DS_Store
+fcm-service-account.json
+*firebase-adminsdk*.json
+*service-account*.json
+third_party/
+__pycache__/
+*.pyc
