@@ -1,8 +1,17 @@
 # push-agent (homed-service-push)
 
-Пакеты сервиса-агента push-уведомлений для HOMEd на OpenWrt, версия **1.0.1**.
-Внутри пакета: бинарь `/usr/bin/homed-push`, конфиг `/etc/homed/homed-push.conf`,
-init-скрипт `/etc/init.d/homed-push-agent` (procd). Зависимости: `homed-common`, `homed-qt`, `curl`.
+Пакеты и исходники сервиса-агента push-уведомлений для HOMEd, версия **1.0.1**.
+Внутри пакета: бинарь `/usr/bin/homed-push`, конфиг `/etc/homed/homed-push.conf`, init-скрипт
+`/etc/init.d/homed-push-agent` (OpenWrt procd) или systemd-юнит `homed-push.service` (Debian/Ubuntu).
+Зависимости: `homed-common`, `homed-qt`, `curl` (в .deb — `curl, homed-qt, libatomic1`).
+
+## Исходники
+
+- `service/` — Qt5-сервис `homed-service-push` (C++/MQTT/curl), рядом `homed-common/` (u236, своя лицензия),
+  скрипты сборки `scripts/build-ipk.sh`, `scripts/build-apk.sh`, `scripts/build-deb.sh`.
+- `relay/` — сервер уведомлений (`server.py`, FCM HTTP v1) и управление установками (`pushctl.py`);
+  ключ сервис-аккаунта в репозиторий не входит.
+- `python-agent/` — запасной агент `push_agent.py` (python3-stdlib).
 
 ## Для OpenWrt с opkg (версии ниже 25.12)
 

@@ -1,0 +1,8 @@
+Package: homed-service-push
+Version: 1.0.0
+Architecture: arm_cortex-a7_neon-vfpv4
+Maintainer: Max Bond <bond-ma.ru>
+Depends: homed-common, homed-qt, curl
+Section: misc
+Priority: standard
+Description: HOMEd Push Agent - MQTT (homed) to HTTPS push relay (push.bond-ma.ru)

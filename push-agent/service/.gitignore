@@ -1,0 +1,9 @@
+homed-service-push/Makefile
+homed-service-push/*.o
+homed-service-push/moc_*.cpp
+homed-service-push/*.moc
+homed-service-push/homed-push
+homed-service-push/.qmake.stash
+build/
+homed-service-push/obj/
+homed-service-push/moc_predefs.h

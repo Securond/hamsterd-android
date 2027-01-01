@@ -1,0 +1,6 @@
+#!/bin/sh
+
+/etc/init.d/homed-push-agent enable
+/etc/init.d/homed-push-agent start
+
+exit 0

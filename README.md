@@ -1,8 +1,8 @@
 # HAMSTERd
 
 Мобильный клиент для системы умного дома [HOMEd](https://wiki.homed.dev/) (сервис `homed-web`).
-Лёгкое нативное приложение без сторонних библиотек: Java 8, собственный WebSocket-клиент и графики
-на `Canvas` — всё в одном APK ~140 КБ.
+Лёгкое нативное приложение: Java 8, собственный WebSocket-клиент и графики на `Canvas`;
+push-уведомления — через Firebase Cloud Messaging (APK ~2 МБ).
 
 ## Возможности
 
@@ -137,3 +137,14 @@ src/ru/community/homed/
 
 Сборка: `ANDROID_HOME=... JAVA_HOME=... bash build.sh` — зависимости FCM тянутся `tools/fetch_deps.py`
 в `third_party/` (кэш), ресурсы из `google-services.json` генерирует `tools/gen_google_services.py`.
+
+## Исходники и пакеты push-агента
+
+В репозитории, в каталоге [`push-agent/`](push-agent/README.md):
+
+- `push-agent/*.ipk`, `*.apk`, `*.deb` — собранные пакеты сервиса `homed-service-push` версии 1.0.1
+  под все официальные архитектуры HOMEd (OpenWrt opkg, OpenWrt 25.12+ apk, Debian/Ubuntu apt);
+- `push-agent/service/` — исходники Qt-сервиса (`homed-service-push` + `homed-common`) и скрипты сборки
+  `build-ipk.sh`, `build-apk.sh`, `build-deb.sh`;
+- `push-agent/relay/` — сервер уведомлений (`server.py`) и утилита управления `pushctl.py`;
+- `push-agent/python-agent/` — запасной python-агент `push_agent.py`.
