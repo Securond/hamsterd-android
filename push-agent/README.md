@@ -28,5 +28,18 @@ init-скрипт `/etc/init.d/homed-push-agent` (procd). Зависимости
 
 Установка: `apk add --allow-untrusted homed-service-push_1.0.1_<arch>.apk`
 
-Архитектуру устройства показывает `opkg print-architecture` (opkg) или файл `/etc/apk/arch` (apk).
-Приложение HAMSTERd при установке агента из настроек само выбирает формат и файл под архитектуру homed.
+## Для Debian/Ubuntu (apt, apt.homed.dev)
+
+| Архитектура Debian | Файл | Размер, байт | SHA-256 |
+|---|---|---|---|
+| `amd64` | `homed-service-push_1.0.1_amd64.deb` | 21554 | `10b191e03b363799a50a42c4fd40461eb479b800496fec41a5e370fb90cf4453` |
+| `arm64` | `homed-service-push_1.0.1_arm64.deb` | 21806 | `dbea980d0c89d3686cb7e32c9004c1f259f44e20de039f24741e2461c3df578e` |
+| `aarch64` | `homed-service-push_1.0.1_aarch64.deb` | 21814 | `0d1c7ac8dae21dfd7d7d9adb3dbdba51f26aeeac9161b11588596b8d8ceed9bd` |
+| `armhf` | `homed-service-push_1.0.1_armhf.deb` | 21330 | `a32843e0d15fa673c3e1c097cb4071eb5ee97d6166ecb18b7c5d12da01980407` |
+| `riscv64` | `homed-service-push_1.0.1_riscv64.deb` | 21438 | `9066d6939af014f300d5bece5e5456214ac9e7638c255c6660a10fba2641db06` |
+
+Установка: `dpkg -i homed-service-push_1.0.1_<arch>.deb` (служба systemd `homed-push.service`).
+
+Архитектуру устройства показывает `opkg print-architecture` (opkg), `/etc/apk/arch` (apk) или
+`dpkg --print-architecture` (Debian). Приложение HAMSTERd при установке агента из настроек само
+выбирает формат и файл под архитектуру homed.
