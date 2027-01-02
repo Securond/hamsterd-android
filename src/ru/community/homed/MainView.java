@@ -5,8 +5,11 @@ import android.content.Context;
 import android.graphics.Typeface;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Spannable;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.util.Log;
 import android.view.DragEvent;
 import android.view.Gravity;
@@ -67,6 +70,8 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         int w = 1, h = 1;
         String group = "";
         List<String> ex = new ArrayList<>();   // исключённые сущности плитки-устройства ("epId|property")
+        int rangeIdx = -1;                     // диапазон по умолчанию графика (interval блока дашборда)
+        List<String> seriesNames = null;       // имена серий мульти-графика (для сохранения)
     }
 
     private final Context ctx;
@@ -107,24 +112,45 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     // состояние графика
     private ChartView chartView;
     private TextView chartStats;
+    private TextView chartLegend;
     private String chartRequestId;
-    private String chartEndpoint, chartProperty, chartTitle;
-    private int chartRange = 1;
+    private String chartTitle;
+    private List<Tile.ChartSeries> chartSeriesList;
+    private boolean chartOverlayMode;
+    private String[] chartSeriesLast;
+    private int chartRecvCount, chartRecvOk;
+    private int chartRange = 3;
     private int chartSeq = 0;
-    private final TextView[] chartChips = new TextView[4];
+    private final TextView[] chartChips = new TextView[7];
 
-    private static final long[] RANGES = {3600L, 86400L, 7 * 86400L, 30 * 86400L};
-    private static final String[] RANGE_LABELS = {"1ч", "24ч", "7д", "30д"};
+    // диапазоны графика: 1ч + интервалы блоков HOMEd (2h, 8h, 24h, week, month, year)
+    private static final long[] RANGES = {3600L, 7200L, 8 * 3600L, 86400L, 7 * 86400L, 30 * 86400L, 365 * 86400L};
+    private static final String[] RANGE_LABELS = {"1ч", "2ч", "8ч", "24ч", "7д", "30д", "1г"};
+    private static final String[] INTERVAL_KEYS = {"1h", "2h", "8h", "24h", "week", "month", "year"};
+    private static final int DEFAULT_RANGE = 3;   // 24ч
 
-    // кэш данных для спарклайнов плиток
+    private static int intervalIndex(String v) {
+        if (v != null) {
+            for (int i = 0; i < INTERVAL_KEYS.length; i++) if (INTERVAL_KEYS[i].equals(v)) return i;
+        }
+        return DEFAULT_RANGE;
+    }
+
+    // кэш данных для спарклайнов и плиток-графиков
     static class Series {
         long[] xs; double[] ys; boolean text; boolean step = true;
         long updated; boolean loading; long requested;
         final List<MiniChartView> views = new ArrayList<>();
-        final List<ChartView> charts = new ArrayList<>();
+        final List<ChartBind> charts = new ArrayList<>();
+    }
+    /** Привязка графика к серии: key == null — обычный одиночный график (setData), иначе серия мульти-графика. */
+    static class ChartBind {
+        ChartView view; String key;
     }
     private final Map<String, Series> seriesCache = new HashMap<>();
-    private final Map<String, Integer> chartSel = new HashMap<>();
+    private final Map<String, Long> chartSel = new HashMap<>();
+    private final Map<String, Long> chartSelExp = new HashMap<>();   // до какого момента (мс) показывать выбранную точку
+    private static final long CHART_SEL_MS = 5000L;
     private final Set<String> groupExpanded = new HashSet<>();   // раскрытые плитки-устройства
     private long lastModelRefreshAt = 0;
     private boolean modelRefreshPosted = false;
@@ -1234,12 +1260,30 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                             String xv = pa.optString(k, "");
                             if (!xv.isEmpty()) e.ex.add(xv);
                         }
+                        e.rangeIdx = jo.has("r") ? jo.optInt("r", -1) : -1;
+                        JSONArray sn = jo.optJSONArray("sn");
+                        if (sn != null) {
+                            e.seriesNames = new ArrayList<>();
+                            for (int k = 0; k < sn.length(); k++) e.seriesNames.add(sn.optString(k, ""));
+                        }
                     } else continue;
                     if (e.key == null || e.key.isEmpty() || "null".equals(e.key)) continue;
                     Tile.Card c = Tile.resolve(client.model, e.key);
                     if (c == null || !c.valid()) continue;
                     String ttl = (o instanceof JSONObject) ? ((JSONObject) o).optString("t", "") : "";
                     if (!ttl.isEmpty()) c.titleOverride = ttl;
+                    if (c.chartOnly && e.rangeIdx >= 0 && e.rangeIdx < RANGES.length) c.chartDefaultRange = e.rangeIdx;
+                    if (c.chartSeries != null && e.seriesNames != null) {
+                        for (int k = 0; k < c.chartSeries.size() && k < e.seriesNames.size(); k++) {
+                            String nm = e.seriesNames.get(k);
+                            if (nm != null && !nm.isEmpty()) c.chartSeries.get(k).title = nm;
+                        }
+                    }
+                    if (c.chartSeries != null && (e.seriesNames == null || e.seriesNames.isEmpty())) {
+                        e.seriesNames = new ArrayList<>();
+                        for (Tile.ChartSeries cs : c.chartSeries) e.seriesNames.add(cs.title == null ? "" : cs.title);
+                    }
+                    if (c.chartOnly && e.rangeIdx < 0 && c.chartDefaultRange >= 0) e.rangeIdx = c.chartDefaultRange;
                     if (c.chartOnly) { e.w = cols; if (e.h < 2) e.h = 2; }
                     if (c.deviceGroup) {
                         Model.Service sv = client.model.services.get(c.serviceKey);
@@ -1278,6 +1322,15 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                     o.put("t", e.card.titleOverride);
                 if (e.card != null && e.card.deviceGroup && e.card.groupProps != null)
                     o.put("p", new JSONArray(e.card.groupProps));
+                if (e.card != null && e.card.chartOnly) {
+                    int r = e.rangeIdx >= 0 ? e.rangeIdx : e.card.chartDefaultRange;
+                    if (r >= 0) o.put("r", r);
+                }
+                if (e.card != null && e.card.chartSeries != null) {
+                    JSONArray sn = new JSONArray();
+                    for (Tile.ChartSeries cs : e.card.chartSeries) sn.put(cs.title == null ? "" : cs.title);
+                    o.put("sn", sn);
+                }
                 arr.put(o);
             } catch (Exception ignored) { }
         }
@@ -1288,6 +1341,13 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         Entry e = new Entry();
         e.key = c.key;
         e.card = c;
+        if (c != null && c.chartOnly) {
+            if (c.chartDefaultRange >= 0) e.rangeIdx = c.chartDefaultRange;
+            if (c.chartSeries != null) {
+                e.seriesNames = new ArrayList<>();
+                for (Tile.ChartSeries cs : c.chartSeries) e.seriesNames.add(cs.title == null ? "" : cs.title);
+            }
+        }
         if (c != null && c.deviceGroup) {
             int n = c.groupProps == null ? 0 : c.groupProps.size();
             e.h = groupHeightFor(n);
@@ -1396,6 +1456,20 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         currentConfigKey = "dash:" + t.title;
         List<Entry> defaults = entriesFromDashboard(t.dashboard);
         List<Entry> entries = loadEntries(currentConfigKey, defaults);
+        if (settings.gridConfig(currentConfigKey) != null) {
+            boolean changed = migrateDashboardEntries(entries, defaults);
+            if (settings.gridVersion(currentConfigKey) < 2) {
+                // v2: плитки-графики дашборда стали выше (3 клетки) — поднимаем сохранённые высотой 2
+                for (Entry e : entries) {
+                    if (e.card != null && e.card.chartOnly && e.h < 3) {
+                        e.h = 3;
+                        changed = true;
+                    }
+                }
+                settings.saveGridVersion(currentConfigKey, 2);
+            }
+            if (changed) saveEntries(currentConfigKey, entries);
+        }
         currentGrid = entries;
         if (editMode) {
             addEditHeader("Правка дашборда: долгое нажатие — перетащить, тап — размер, ✕ — убрать, «＋ Добавить плитку» — добавить датчик или график из recorder.", currentConfigKey);
@@ -1408,6 +1482,53 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         if (editMode) addEditAddButton(entries, currentConfigKey, Tab.DASHBOARD);
     }
 
+    /**
+     * Переносит сохранённую раскладку дашборда на новую модель графиков: одиночные chart-плитки,
+     * которые в блоке с chart: combined/overlay собираются в один мульти-график, заменяются
+     * одной мульти-записью; одиночным графикам подставляется диапазон по умолчанию от блока.
+     */
+    private boolean migrateDashboardEntries(List<Entry> entries, List<Entry> defaults) {
+        boolean changed = false;
+        for (Entry de : defaults) {
+            if (de.card == null || de.card.chartSeries == null || de.card.chartSeries.size() < 2) continue;
+            boolean has = false;
+            for (Entry e : entries) if (de.key.equals(e.key)) { has = true; break; }
+            if (has) continue;
+            String g = de.group == null ? "" : de.group;
+            Set<String> want = new HashSet<>();
+            for (Tile.ChartSeries cs : de.card.chartSeries) want.add("chart:" + cs.endpoint + "|" + cs.property);
+            int insertAt = -1;
+            List<Entry> drop = new ArrayList<>();
+            for (int i = 0; i < entries.size(); i++) {
+                Entry e = entries.get(i);
+                String eg = e.group == null ? "" : e.group;
+                if (!eg.equals(g) || !want.contains(e.key)) continue;
+                if (insertAt < 0) insertAt = i;
+                drop.add(e);
+            }
+            if (drop.isEmpty()) continue;
+            entries.removeAll(drop);
+            if (insertAt > entries.size()) insertAt = entries.size();
+            entries.add(insertAt, de);
+            changed = true;
+        }
+        Map<String, Integer> defRange = new HashMap<>();
+        for (Entry de : defaults) {
+            if (de.card != null && de.card.chartOnly && de.card.chartSeries == null && de.card.chartDefaultRange >= 0) {
+                defRange.put(de.key, de.card.chartDefaultRange);
+            }
+        }
+        for (Entry e : entries) {
+            if (e.card != null && e.card.chartOnly && e.card.chartSeries == null && e.card.chartDefaultRange < 0
+                    && defRange.containsKey(e.key)) {
+                e.card.chartDefaultRange = defRange.get(e.key);
+                e.rangeIdx = e.card.chartDefaultRange;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     private List<Entry> entriesFromDashboard(JSONObject d) {
         List<Entry> out = new ArrayList<>();
         if (d == null) return out;
@@ -1417,16 +1538,48 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             JSONObject b = blocks.optJSONObject(bi);
             if (b == null) continue;
             String group = b.optString("name", "");
+            String chartMode = b.optString("chart", "default");
+            boolean combine = "combined".equals(chartMode) || "overlay".equals(chartMode);
+            boolean overlay = "overlay".equals(chartMode);
+            int rangeIdx = intervalIndex(b.optString("interval", "24h"));
+            int chartH = "small".equals(b.optString("height", "normal")) ? 2 : 3;
             JSONArray items = b.optJSONArray("items");
             if (items == null) continue;
+            List<Tile.ChartSeries> pending = new ArrayList<>();
             for (int ii = 0; ii < items.length(); ii++) {
                 JSONObject it = items.optJSONObject(ii);
                 if (it == null) continue;
+                if (it.optBoolean("break", false)) {
+                    flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
+                    continue;
+                }
                 String endpoint = it.optString("endpoint", "");
                 String name = it.optString("name", "");
                 String expose = it.has("expose") ? it.optString("expose", "") : "";
                 String property = it.has("property") ? it.optString("property", "") : "";
-                Tile.Card c = null;
+                if (expose.isEmpty() && !property.isEmpty()) {
+                    if (!combine) {
+                        // default: каждый график — отдельной плиткой
+                        Tile.Card c = Tile.chartCard(client.model, endpoint, property, name.isEmpty() ? null : name);
+                        c.chartDefaultRange = rangeIdx;
+                        if (c.valid()) {
+                            Entry e = entryOf(c);
+                            e.group = group;
+                            e.w = cols;
+                            e.h = chartH;
+                            out.add(e);
+                        }
+                    } else {
+                        // combined/overlay: подряд идущие серии — в один график
+                        Tile.ChartSeries cs = new Tile.ChartSeries();
+                        cs.endpoint = endpoint;
+                        cs.property = property;
+                        cs.title = name;
+                        pending.add(cs);
+                    }
+                    continue;
+                }
+                flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
                 if (!expose.isEmpty()) {
                     Model.Device dev = client.model.findDeviceByEndpoint(endpoint);
                     if (dev != null) {
@@ -1437,20 +1590,47 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                         if (ep == null) ep = dev.endpoint(epId);
                         List<String> props = Model.exposeProperties(expose, ep.options);
                         String prop = props.isEmpty() ? expose : props.get(0);
-                        c = Tile.of(client.model, s, dev, epId, expose, prop, name.isEmpty() ? null : name);
+                        Tile.Card c = Tile.of(client.model, s, dev, epId, expose, prop, name.isEmpty() ? null : name);
+                        if (c != null && c.valid()) {
+                            Entry e = entryOf(c);
+                            e.group = group;
+                            out.add(e);
+                        }
                     }
-                } else if (!property.isEmpty()) {
-                    c = Tile.chartCard(client.model, endpoint, property, name.isEmpty() ? null : name);
-                }
-                if (c != null && c.valid()) {
-                    Entry e = entryOf(c);
-                    e.group = group;
-                    if (c.chartOnly) { e.w = cols; e.h = 2; }
-                    out.add(e);
                 }
             }
+            flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
         }
         return out;
+    }
+
+    /** Собирает накопленные серии блока в запись (одна серия — обычный график, несколько — мульти-график). */
+    private void flushChartSeries(List<Entry> out, List<Tile.ChartSeries> pending, boolean overlay,
+                                  int rangeIdx, int chartH, String group) {
+        if (pending.isEmpty()) return;
+        if (pending.size() == 1) {
+            Tile.ChartSeries s = pending.get(0);
+            String ttl = s.title == null || s.title.isEmpty() ? null : s.title;
+            Tile.Card c = Tile.chartCard(client.model, s.endpoint, s.property, ttl);
+            c.chartDefaultRange = rangeIdx;
+            if (c.valid()) {
+                Entry e = entryOf(c);
+                e.group = group;
+                e.w = cols;
+                e.h = chartH;
+                out.add(e);
+            }
+        } else {
+            Tile.Card c = Tile.chartGroupCard(client.model, pending, overlay, rangeIdx, null);
+            if (c.valid()) {
+                Entry e = entryOf(c);
+                e.group = group;
+                e.w = cols;
+                e.h = chartH;
+                out.add(e);
+            }
+        }
+        pending.clear();
     }
 
     // ------------------------------------------------------------------ instance tab
@@ -2338,10 +2518,24 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
 
     @Override
     public void openChart(Tile.Card c) {
-        chartEndpoint = c.endpointStr;
-        chartProperty = c.property;
-        chartTitle = Tile.title(c, client.model);
-        chartRange = 1;
+        chartSeriesList = new ArrayList<>();
+        if (c.chartSeries != null && !c.chartSeries.isEmpty()) {
+            chartSeriesList.addAll(c.chartSeries);
+            chartTitle = Tile.title(c, client.model);
+            chartOverlayMode = c.chartOverlay;
+        } else {
+            Tile.ChartSeries cs = new Tile.ChartSeries();
+            cs.endpoint = c.endpointStr;
+            cs.property = c.property;
+            cs.title = Tile.title(c, client.model);
+            cs.unit = Tile.unitOf(client.model, cs.endpoint, cs.property);
+            Model.RecorderItem ri = client.model.recorderItem(cs.endpoint, cs.property);
+            cs.text = ri != null && ri.text;
+            chartSeriesList.add(cs);
+            chartTitle = cs.title;
+            chartOverlayMode = false;
+        }
+        chartRange = chartRangeOf(c);
         showChartOverlay();
         requestChart();
     }
@@ -2368,21 +2562,30 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         top.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         col.addView(top);
 
+        HorizontalScrollView hscroll = new HorizontalScrollView(ctx);
+        hscroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(ctx);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        chips.setPadding(0, Ui.dp(ctx, 6), 0, Ui.dp(ctx, 10));
+        chips.setPadding(0, Ui.dp(ctx, 6), 0, Ui.dp(ctx, 6));
         for (int i = 0; i < RANGE_LABELS.length; i++) {
             final int idx = i;
             TextView chip = Ui.tv(ctx, RANGE_LABELS[i], 13, Ui.MUTED, true);
-            chip.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 6), Ui.dp(ctx, 14), Ui.dp(ctx, 6));
+            chip.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 12), Ui.dp(ctx, 6));
             LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.rightMargin = Ui.dp(ctx, 8);
             chip.setOnClickListener(v -> { chartRange = idx; updateChips(); requestChart(); });
             chartChips[i] = chip;
             chips.addView(chip, lp);
         }
-        col.addView(chips);
+        hscroll.addView(chips);
+        col.addView(hscroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         updateChips();
+
+        chartLegend = Ui.tv(ctx, "", 12, Ui.MUTED, false);
+        chartLegend.setPadding(0, 0, 0, Ui.dp(ctx, 6));
+        chartLegend.setVisibility((chartSeriesList != null && chartSeriesList.size() > 1) ? VISIBLE : GONE);
+        col.addView(chartLegend);
+        buildChartLegend();
 
         chartStats = Ui.tv(ctx, "", 13, Ui.MUTED, false);
         chartStats.setPadding(0, 0, 0, Ui.dp(ctx, 8));
@@ -2390,7 +2593,21 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
 
         chartView = new ChartView(ctx);
         chartView.setInteractive(true);
-        chartView.setUnit(unitOf(chartEndpoint, chartProperty));
+        if (chartSeriesList != null && !chartSeriesList.isEmpty()) {
+            List<ChartView.Def> defs = new ArrayList<>();
+            for (int i = 0; i < chartSeriesList.size(); i++) {
+                Tile.ChartSeries cs = chartSeriesList.get(i);
+                ChartView.Def df = new ChartView.Def();
+                df.key = "s" + i;
+                df.name = cs.title == null ? "" : cs.title;
+                df.unit = cs.unit == null ? "" : cs.unit;
+                df.text = cs.text;
+                df.color = ChartView.PALETTE[i % ChartView.PALETTE.length];
+                defs.add(df);
+            }
+            chartView.configure(defs);
+            chartView.setOverlay(chartOverlayMode);
+        }
         col.addView(chartView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ctx, 300)));
 
         TextView hint = Ui.tv(ctx, "Данные из сервиса recorder HOMEd", 11, Ui.MUTED, false);
@@ -2410,33 +2627,71 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     }
 
     private void requestChart() {
-        if (chartEndpoint == null || chartProperty == null || chartView == null) return;
+        if (chartView == null || chartSeriesList == null || chartSeriesList.isEmpty()) return;
         long end = System.currentTimeMillis();
         long start = end - RANGES[chartRange] * 1000L;
         chartView.setRange(start, end);
         chartView.setLoading();
         chartStats.setText("загрузка…");
-        chartRequestId = "app" + (++chartSeq);
+        chartSeq++;
+        chartRequestId = "app" + chartSeq;
         chartAwaiting = true;
-        client.requestRecorderData(chartRequestId, chartEndpoint, chartProperty, start, end, false);
+        chartRecvCount = 0;
+        chartRecvOk = 0;
+        chartSeriesLast = new String[chartSeriesList.size()];
+        buildChartLegend();
+        for (int i = 0; i < chartSeriesList.size(); i++) {
+            Tile.ChartSeries s = chartSeriesList.get(i);
+            client.requestRecorderData(chartRequestId + ":" + i, s.endpoint, s.property, start, end, false);
+        }
         final String id = chartRequestId;
         postDelayed(() -> {
             if (id.equals(chartRequestId) && chartAwaiting && chartView != null) {
                 chartAwaiting = false;
-                chartView.setData(new long[0], new double[0], false);
-                chartStats.setText("нет данных за выбранный период");
+                if (chartRecvOk == 0) {
+                    chartView.setEmpty();
+                    chartStats.setText("нет данных за выбранный период");
+                } else {
+                    chartStats.setText("получено " + chartRecvOk + " из " + chartSeriesList.size() + " серий");
+                }
             }
         }, 14000);
     }
 
+    /** Легенда полноэкранного мульти-графика: цвет, имя серии и последнее значение. */
+    private void buildChartLegend() {
+        if (chartLegend == null || chartSeriesList == null || chartSeriesList.size() < 2) return;
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        for (int i = 0; i < chartSeriesList.size(); i++) {
+            Tile.ChartSeries cs = chartSeriesList.get(i);
+            if (i > 0) sb.append("   ");
+            int col = ChartView.PALETTE[i % ChartView.PALETTE.length];
+            int st = sb.length();
+            sb.append("●");
+            sb.setSpan(new ForegroundColorSpan(col), st, sb.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(" ").append(cs.title == null ? "" : cs.title);
+            String last = chartSeriesLast != null && i < chartSeriesLast.length ? chartSeriesLast[i] : null;
+            if (last != null && !last.isEmpty()) {
+                sb.append("  ");
+                int vs = sb.length();
+                sb.append(last);
+                sb.setSpan(new ForegroundColorSpan(Ui.TEXT), vs, sb.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        chartLegend.setText(sb);
+    }
+
     private static String chartKeyOf(Tile.Card c) {
+        if (c.chartSeries != null && !c.chartSeries.isEmpty()) return c.key;
         return c.endpointStr + "|" + c.property;
     }
 
     @Override
     public int chartRangeOf(Tile.Card c) {
         Integer v = chartRangeSel.get(chartKeyOf(c));
-        return v == null ? 1 : v;
+        if (v != null && v >= 0 && v < RANGES.length) return v;
+        int d = c.chartDefaultRange;
+        return (d >= 0 && d < RANGES.length) ? d : DEFAULT_RANGE;
     }
 
     @Override
@@ -2445,26 +2700,27 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         String k = chartKeyOf(c);
         if (chartRangeOf(c) == idx) return;
         chartRangeSel.put(k, idx);
-        chartSel.put(k, -1);
+        chartSel.remove(k);
+        chartSelExp.remove(k);
         refresh(true);
     }
 
-    private Series seriesFor(Tile.Card c, int rangeIdx) {
-        String key = c.endpointStr + "|" + c.property + "|" + rangeIdx;
+    private Series seriesFor(String endpoint, String property, int rangeIdx) {
+        String key = endpoint + "|" + property + "|" + rangeIdx;
         Series s = seriesCache.get(key);
         if (s == null) { s = new Series(); seriesCache.put(key, s); }
         long now = System.currentTimeMillis();
         if (!(s.loading && now - s.requested < 8000) && !(s.updated > 0 && now - s.updated < 120000)) {
             s.loading = true;
             s.requested = now;
-            client.requestRecorderData("tile:" + key, c.endpointStr, c.property, now - RANGES[rangeIdx] * 1000L, now, false);
+            client.requestRecorderData("tile:" + key, endpoint, property, now - RANGES[rangeIdx] * 1000L, now, false);
         }
         return s;
     }
 
     @Override
     public void bindMiniChart(Tile.Card c, MiniChartView view) {
-        Series s = seriesFor(c, 1);
+        Series s = seriesFor(c.endpointStr, c.property, DEFAULT_RANGE);
         s.views.add(view);
         if (s.views.size() > 24) s.views.remove(0);
         if (s.updated > 0) view.setData(s.xs, s.ys, s.text);
@@ -2474,32 +2730,69 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     public void bindChartTile(Tile.Card c, ChartView view) {
         final String selKey = chartKeyOf(c);
         int rangeIdx = chartRangeOf(c);
-        Series s = seriesFor(c, rangeIdx);
-        s.charts.add(view);
-        if (s.charts.size() > 24) s.charts.remove(0);
         long now = System.currentTimeMillis();
-        view.setRange(now - RANGES[rangeIdx] * 1000L, now);
-        view.setUnit(unitOf(c.endpointStr, c.property));
-        // выбор точки переживает перестройку дашборда (обновления модели HOMEd)
-        Integer sel = chartSel.get(selKey);
-        view.setSelection(sel == null ? -1 : sel);
-        view.setSelCb(idx -> chartSel.put(selKey, idx));
+        long start = now - RANGES[rangeIdx] * 1000L;
+        view.setRange(start, now);
+        if (c.chartSeries != null && !c.chartSeries.isEmpty()) {
+            // мульти-график: по серии на запись getData, точки накладываются на общую ось времени
+            view.setOverlay(c.chartOverlay);
+            List<ChartView.Def> defs = new ArrayList<>();
+            List<Series> cache = new ArrayList<>();
+            for (int i = 0; i < c.chartSeries.size(); i++) {
+                Tile.ChartSeries cs = c.chartSeries.get(i);
+                ChartView.Def df = new ChartView.Def();
+                df.key = "s" + i;
+                df.name = cs.title == null ? "" : cs.title;
+                df.unit = cs.unit == null ? "" : cs.unit;
+                df.text = cs.text;
+                df.color = ChartView.PALETTE[i % ChartView.PALETTE.length];
+                defs.add(df);
+                cache.add(seriesFor(cs.endpoint, cs.property, rangeIdx));
+            }
+            view.configure(defs);
+            bindChartSelection(view, selKey, now);
+            boolean anyLoaded = false;
+            for (int i = 0; i < cache.size(); i++) {
+                Series s = cache.get(i);
+                ChartBind b = new ChartBind();
+                b.view = view;
+                b.key = defs.get(i).key;
+                s.charts.add(b);
+                if (s.charts.size() > 24) s.charts.remove(0);
+                if (s.updated > 0) { view.putData(b.key, s.xs, s.ys, s.text, s.step); anyLoaded = true; }
+            }
+            if (!anyLoaded) view.setLoading();
+            return;
+        }
+        Series s = seriesFor(c.endpointStr, c.property, rangeIdx);
+        ChartBind b = new ChartBind();
+        b.view = view;
+        b.key = null;
+        s.charts.add(b);
+        if (s.charts.size() > 24) s.charts.remove(0);
+        view.setUnit(Tile.unitOf(client.model, c.endpointStr, c.property));
+        // выбор точки переживает перестройку дашборда (обновления модели HOMEd), но не дольше 5 с
+        bindChartSelection(view, selKey, now);
         if (s.updated > 0) view.setData(s.xs, s.ys, s.text, s.step);
         else view.setLoading();
     }
 
-    /** Единица измерения свойства (подпись значения в точке графика). */
-    private String unitOf(String endpoint, String property) {
-        try {
-            Model.Device d = client.model.findDeviceByEndpoint(endpoint);
-            if (d == null) return "";
-            String[] parts = endpoint.split("/");
-            String epId = parts.length >= 3 ? parts[2] : "common";
-            Model.DeviceEndpoint ep = d.find(epId);
-            if (ep == null) ep = d.endpoint(epId);
-            JSONObject opt = Model.optionFor(ep, property);
-            return opt == null ? "" : opt.optString("unit", "");
-        } catch (Exception e) { return ""; }
+    /** Восстанавливает выбранную точку графика, если её 5-секундный срок ещё не истёк. */
+    private void bindChartSelection(ChartView view, final String selKey, long now) {
+        Long sel = chartSel.get(selKey);
+        Long exp = chartSelExp.get(selKey);
+        long rem = sel == null || exp == null ? 0L : exp - now;
+        if (sel != null && sel > 0 && rem > 0) view.setSelection(sel, rem);
+        else { chartSel.remove(selKey); chartSelExp.remove(selKey); }
+        view.setSelCb(t -> {
+            if (t > 0) {
+                chartSel.put(selKey, t);
+                chartSelExp.put(selKey, System.currentTimeMillis() + CHART_SEL_MS);
+            } else {
+                chartSel.remove(selKey);
+                chartSelExp.remove(selKey);
+            }
+        });
     }
 
     @Override
@@ -2560,56 +2853,84 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             for (MiniChartView v : new ArrayList<>(s.views)) {
                 if (v.isAttachedToWindow()) v.setData(x2, y2, text);
             }
-            for (ChartView cv : new ArrayList<>(s.charts)) {
-                if (cv.isAttachedToWindow()) cv.setData(x2, y2, text, s.step);
+            for (ChartBind b : new ArrayList<>(s.charts)) {
+                ChartView cv = b.view;
+                if (cv == null || !cv.isAttachedToWindow()) continue;
+                if (b.key == null) cv.setData(x2, y2, text, s.step);
+                else cv.putData(b.key, x2, y2, text, s.step);
             }
             return;
         }
-        // полный экран графика
-        do {
-            if (chartView == null || chartRequestId == null) return;
-            if (!chartRequestId.equals(id)) return;
-            JSONArray ts = m.optJSONArray("timestamp");
-            JSONArray vs = m.optJSONArray("value");
-            boolean aggregated = false;
-            if (vs == null) { vs = m.optJSONArray("avg"); aggregated = true; }
-            if (ts == null || vs == null || ts.length() == 0) return;
-            chartAwaiting = false;
-            int n = Math.min(ts.length(), vs.length());
-            Model.RecorderItem ri = client.model.recorderItem(chartEndpoint, chartProperty);
-            boolean text = ri != null && ri.text;
-            long[] xs = new long[n];
-            double[] ys = new double[n];
-            double min = Double.MAX_VALUE, max = -Double.MAX_VALUE;
-            int ok = 0;
-            for (int i = 0; i < n; i++) {
-                long x = ts.optLong(i, 0);
-                String sv = vs.optString(i, "");
-                double y;
-                if (text) {
-                    String s = sv.toLowerCase(Locale.US);
-                    y = (s.equals("true") || s.equals("on") || s.equals("1")) ? 1 : 0;
-                } else {
-                    try { y = Double.parseDouble(sv.trim()); } catch (Exception e) { continue; }
-                }
-                xs[ok] = x;
-                ys[ok] = y;
-                if (y < min) min = y;
-                if (y > max) max = y;
-                ok++;
-            }
-            if (ok == 0) return;
-            long[] x2 = new long[ok];
-            double[] y2 = new double[ok];
-            System.arraycopy(xs, 0, x2, 0, ok);
-            System.arraycopy(ys, 0, y2, 0, ok);
-            chartView.setData(x2, y2, text, text || !aggregated);
+        // полный экран графика (id вида app<seq>:<индекс серии>)
+        if (chartView == null || chartRequestId == null || chartSeriesList == null) return;
+        String prefix = chartRequestId + ":";
+        int si;
+        try {
+            if (!id.startsWith(prefix)) return;
+            si = Integer.parseInt(id.substring(prefix.length()));
+        } catch (Exception e) { return; }
+        if (si < 0 || si >= chartSeriesList.size()) return;
+        Tile.ChartSeries cs = chartSeriesList.get(si);
+        boolean text = cs.text;
+        String skey = "s" + si;
+        chartRecvCount++;
+        JSONArray ts = m.optJSONArray("timestamp");
+        JSONArray vs = m.optJSONArray("value");
+        boolean aggregated = false;
+        if (vs == null) { vs = m.optJSONArray("avg"); aggregated = true; }
+        if (ts == null || vs == null || ts.length() == 0) {
+            chartView.putData(skey, new long[0], new double[0], text, text);
+            if (chartRecvCount >= chartSeriesList.size()) chartAwaiting = false;
+            return;
+        }
+        int n = Math.min(ts.length(), vs.length());
+        long[] xs = new long[n];
+        double[] ys = new double[n];
+        double min = Double.MAX_VALUE, max = -Double.MAX_VALUE;
+        int ok = 0;
+        for (int i = 0; i < n; i++) {
+            long x = ts.optLong(i, 0);
+            String sv = vs.optString(i, "");
+            double y;
             if (text) {
-                chartStats.setText("точек: " + ok + " · последнее: " + (y2[ok - 1] > 0.5 ? "да" : "нет"));
+                String s2 = sv.toLowerCase(Locale.US);
+                y = (s2.equals("true") || s2.equals("on") || s2.equals("1")) ? 1 : 0;
             } else {
-                chartStats.setText("точек: " + ok + (aggregated ? " (средние)" : "") + " · мин " + fmt(min) + " · макс " + fmt(max) + " · посл. " + fmt(y2[ok - 1]));
+                try { y = Double.parseDouble(sv.trim()); } catch (Exception e) { continue; }
             }
-        } while (false);
+            xs[ok] = x;
+            ys[ok] = y;
+            if (y < min) min = y;
+            if (y > max) max = y;
+            ok++;
+        }
+        if (ok == 0) {
+            chartView.putData(skey, new long[0], new double[0], text, text);
+            if (chartRecvCount >= chartSeriesList.size()) chartAwaiting = false;
+            return;
+        }
+        long[] x2 = new long[ok];
+        double[] y2 = new double[ok];
+        System.arraycopy(xs, 0, x2, 0, ok);
+        System.arraycopy(ys, 0, y2, 0, ok);
+        chartView.putData(skey, x2, y2, text, text || !aggregated);
+        chartRecvOk++;
+        if (chartRecvCount >= chartSeriesList.size()) chartAwaiting = false;
+        if (text) {
+            chartStats.setText("точек: " + ok + " · последнее: " + (y2[ok - 1] > 0.5 ? "да" : "нет"));
+        } else if (chartSeriesList.size() > 1) {
+            chartStats.setText("серий: " + chartSeriesList.size() + " · точек: " + ok);
+        } else {
+            chartStats.setText("точек: " + ok + (aggregated ? " (средние)" : "") + " · мин " + fmt(min) + " · макс " + fmt(max) + " · посл. " + fmt(y2[ok - 1]));
+        }
+        if (chartSeriesLast == null || chartSeriesLast.length != chartSeriesList.size()) {
+            chartSeriesLast = new String[chartSeriesList.size()];
+        }
+        String last;
+        if (text) last = (y2[ok - 1] > 0.5 ? "да" : "нет");
+        else last = fmt(y2[ok - 1]) + (cs.unit == null || cs.unit.isEmpty() ? "" : " " + cs.unit);
+        chartSeriesLast[si] = last;
+        buildChartLegend();
     }
 
     private static String fmt(double v) {
@@ -2622,6 +2943,11 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         chartAwaiting = false;
         chartView = null;
         chartStats = null;
+        chartLegend = null;
+        chartSeriesList = null;
+        chartSeriesLast = null;
+        chartRecvCount = 0;
+        chartRecvOk = 0;
         overlay.removeAllViews();
         overlay.setVisibility(GONE);
         updatePagerInput();

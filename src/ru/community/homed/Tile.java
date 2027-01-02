@@ -4,7 +4,10 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.text.Spannable;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -38,7 +41,17 @@ public class Tile {
         void toggleGroup(Card c);
     }
 
-    private static final String[] CHART_RANGE_LABELS = {"1ч", "24ч", "7д", "30д"};
+    /** Диапазоны времени графика (индексы согласованы с RANGES в MainView). */
+    private static final String[] CHART_RANGE_LABELS = {"1ч", "2ч", "8ч", "24ч", "7д", "30д", "1г"};
+
+    /** Серия мульти-графика (блок дашборда с chart: combined/overlay). */
+    public static class ChartSeries {
+        public String endpoint = "";
+        public String property = "";
+        public String title = "";
+        public String unit = "";
+        public boolean text;
+    }
 
     public static class Card {
         public String key;          // serviceKey|deviceId|endpointId|property
@@ -49,6 +62,10 @@ public class Tile {
         public String expose;       // может быть null
         public String titleOverride;
         public boolean chartOnly;
+        // мульти-график: несколько серий в одном графике (chart: combined/overlay)
+        public java.util.List<ChartSeries> chartSeries;
+        public boolean chartOverlay;          // overlay: у каждой серии своя ось Y; combined — общая у серий с одной единицей
+        public int chartDefaultRange = -1;    // диапазон по умолчанию (index блока из дашборда)
         // плитка-устройство: несколько сущностей одного устройства в одной карточке
         public boolean deviceGroup;
         public java.util.List<String> groupProps;   // включённые сущности: "epId|property" (видны всегда)
@@ -61,7 +78,15 @@ public class Tile {
 
         public boolean valid() {
             if (deviceGroup) return dev != null;
-            if (chartOnly) return endpointStr != null && !endpointStr.isEmpty() && !TextUtils.isEmpty(property);
+            if (chartOnly) {
+                if (chartSeries != null) {
+                    for (ChartSeries s : chartSeries) {
+                        if (s != null && !TextUtils.isEmpty(s.endpoint) && !TextUtils.isEmpty(s.property)) return true;
+                    }
+                    return false;
+                }
+                return endpointStr != null && !endpointStr.isEmpty() && !TextUtils.isEmpty(property);
+            }
             return dev != null && ep != null && !property.isEmpty();
         }
     }
@@ -116,6 +141,22 @@ public class Tile {
             c.groupProps = new java.util.ArrayList<>();
             c.key = makeGroupKey(svcKey, d.id);
             return c;
+        }
+        if (key.startsWith("chartg:")) {
+            String rest = key.substring(7);
+            if (rest.length() < 4 || rest.charAt(1) != ':') return null;
+            boolean ov = rest.charAt(0) == 'o';
+            List<ChartSeries> list = new ArrayList<>();
+            for (String part : rest.substring(2).split(";")) {
+                int bar = part.lastIndexOf('|');
+                if (bar <= 0) continue;
+                ChartSeries cs = new ChartSeries();
+                cs.endpoint = part.substring(0, bar);
+                cs.property = part.substring(bar + 1);
+                list.add(cs);
+            }
+            if (list.isEmpty()) return null;
+            return chartGroupCard(model, list, ov, -1, null);
         }
         if (key.startsWith("chart:")) {
             String rest = key.substring(6);
@@ -190,6 +231,71 @@ public class Tile {
         return c;
     }
 
+    /** Ключ мульти-графика (серии + режим) — для сохранения раскладки. */
+    public static String chartGroupKey(List<ChartSeries> list, boolean overlay) {
+        StringBuilder sb = new StringBuilder("chartg:");
+        sb.append(overlay ? 'o' : 'c').append(':');
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(';');
+            sb.append(list.get(i).endpoint).append('|').append(list.get(i).property);
+        }
+        return sb.toString();
+    }
+
+    /** Мульти-график (chart: combined/overlay): несколько серий на общей оси времени. */
+    public static Card chartGroupCard(Model model, List<ChartSeries> list, boolean overlay, int rangeIdx, String titleOverride) {
+        Card c = new Card();
+        c.chartOnly = true;
+        c.chartOverlay = overlay;
+        c.chartDefaultRange = rangeIdx;
+        c.chartSeries = new ArrayList<>();
+        for (ChartSeries src : list) {
+            ChartSeries cs = new ChartSeries();
+            cs.endpoint = src.endpoint;
+            cs.property = src.property;
+            cs.title = src.title == null ? "" : src.title;
+            c.chartSeries.add(cs);
+        }
+        c.key = chartGroupKey(c.chartSeries, overlay);
+        ChartSeries first = c.chartSeries.get(0);
+        c.endpointStr = first.endpoint;
+        c.property = first.property;
+        c.titleOverride = titleOverride;
+        fillSeriesMeta(model, c);
+        if (c.key != null) {
+            for (ChartSeries cs : c.chartSeries) {
+                if (cs.title == null || cs.title.isEmpty()) {
+                    Card tmp = chartCard(model, cs.endpoint, cs.property, null);
+                    cs.title = title(tmp, model);
+                }
+            }
+        }
+        return c;
+    }
+
+    private static void fillSeriesMeta(Model model, Card c) {
+        if (c == null || c.chartSeries == null) return;
+        for (ChartSeries s : c.chartSeries) {
+            s.unit = unitOf(model, s.endpoint, s.property);
+            Model.RecorderItem ri = model.recorderItem(s.endpoint, s.property);
+            s.text = ri != null && ri.text;
+        }
+    }
+
+    /** Единица измерения свойства (подпись значения). */
+    public static String unitOf(Model model, String endpoint, String property) {
+        try {
+            Model.Device d = model.findDeviceByEndpoint(endpoint);
+            if (d == null) return "";
+            String[] parts = endpoint.split("/");
+            String epId = parts.length >= 3 ? parts[2] : "common";
+            Model.DeviceEndpoint ep = d.find(epId);
+            if (ep == null) ep = d.endpoint(epId);
+            JSONObject opt = Model.optionFor(ep, property);
+            return opt == null ? "" : opt.optString("unit", "");
+        } catch (Exception e) { return ""; }
+    }
+
     public static int kind(Card c) {
         if (c != null && c.deviceGroup) return KIND_DEVICE;
         if (c != null && c.chartOnly) return KIND_SENSOR;
@@ -229,6 +335,15 @@ public class Tile {
         if (!TextUtils.isEmpty(c.titleOverride)) return c.titleOverride;
         if (c.deviceGroup) return c.dev != null ? c.dev.name : c.deviceId;
         if (c.chartOnly) {
+            if (c.chartSeries != null && !c.chartSeries.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < c.chartSeries.size(); i++) {
+                    String t = c.chartSeries.get(i).title;
+                    if (i > 0) sb.append(" · ");
+                    sb.append(t == null ? "" : t);
+                }
+                return sb.toString();
+            }
             String n = model.names.get(c.endpointStr + "/" + c.property);
             if (!TextUtils.isEmpty(n)) return n;
             String devName = c.dev != null ? c.dev.name : c.deviceId;
@@ -412,6 +527,58 @@ public class Tile {
 
     // ---------- построение вида ----------
 
+    /** Чипы периода графика (1ч/2ч/8ч/24ч/7д/30д/1г — диапазоны как у HOMEd + 1ч). */
+    private static LinearLayout rangeChips(Context ctx, final Card c, final Callbacks cb) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final int curRange = cb.chartRangeOf(c);
+        for (int ri = 0; ri < CHART_RANGE_LABELS.length; ri++) {
+            final int ridx = ri;
+            boolean sel = ri == curRange;
+            TextView chip = Ui.tv(ctx, CHART_RANGE_LABELS[ri], 11, sel ? Ui.ACCENT : Ui.MUTED, true);
+            chip.setPadding(Ui.dp(ctx, 6), Ui.dp(ctx, 4), Ui.dp(ctx, 6), Ui.dp(ctx, 4));
+            chip.setBackground(sel ? Ui.bgStroke(Ui.CARD2, Ui.ACCENT, 9, 1, ctx) : Ui.bg(Ui.CARD2, 9, ctx));
+            LinearLayout.LayoutParams cl = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cl.leftMargin = Ui.dp(ctx, 4);
+            chip.setOnClickListener(v -> cb.changeChartRange(c, ridx));
+            row.addView(chip, cl);
+        }
+        return row;
+    }
+
+    /** Легенда мульти-графика: цветная точка, имя серии и текущее значение. */
+    private static TextView legendView(Context ctx, Model model, Card c) {
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        for (int i = 0; i < c.chartSeries.size(); i++) {
+            ChartSeries s = c.chartSeries.get(i);
+            if (i > 0) sb.append("   ");
+            int col = ChartView.PALETTE[i % ChartView.PALETTE.length];
+            int st = sb.length();
+            sb.append("●");
+            sb.setSpan(new ForegroundColorSpan(col), st, sb.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.append(" ");
+            sb.append(s.title == null ? "" : s.title);
+            String val = "";
+            try {
+                Card tc = chartCard(model, s.endpoint, s.property, null);
+                val = valueText(tc, model);
+            } catch (Exception ignored) { }
+            if (val != null && !val.isEmpty() && !"—".equals(val)) {
+                sb.append("  ");
+                int vs = sb.length();
+                sb.append(val);
+                sb.setSpan(new ForegroundColorSpan(Ui.TEXT), vs, sb.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        TextView tv = Ui.tv(ctx, "", 11.5f, Ui.MUTED, false);
+        tv.setText(sb);
+        tv.setMaxLines(2);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setPadding(0, 0, 0, Ui.dp(ctx, 8));
+        return tv;
+    }
+
     public static View build(Context ctx, HomedClient client, Card c, boolean editMode, Callbacks cb) {
         if (c.deviceGroup) return buildDeviceGroup(ctx, client, c, editMode, cb);
         LinearLayout box = new LinearLayout(ctx);
@@ -450,51 +617,55 @@ public class Tile {
         }
         box.addView(top, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // мульти-график: легенда сразу под заголовком, без большого зазора
+        final boolean multiChart = c.chartOnly && c.chartSeries != null && !c.chartSeries.isEmpty();
         View sp = new View(ctx);
-        box.addView(sp, Ui.lp(1, Ui.dp(ctx, 10)));
+        box.addView(sp, Ui.lp(1, Ui.dp(ctx, (multiChart && !editMode) ? 3 : 10)));
 
         // значение
-        String vt = valueText(c, client.model);
-        TextView val = Ui.tv(ctx, vt, toggle ? 19 : 22, (toggle && on) ? Ui.ACCENT : Ui.TEXT, true);
-        val.setMaxLines(1);
-        val.setEllipsize(TextUtils.TruncateAt.END);
-        if (c.chartOnly && !editMode) {
-            // строка значения + переключатель периода графика (1ч/24ч/7д/30д)
-            LinearLayout vrow = new LinearLayout(ctx);
-            vrow.setOrientation(LinearLayout.HORIZONTAL);
-            vrow.setGravity(Gravity.CENTER_VERTICAL);
-            vrow.addView(val, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            final int curRange = cb.chartRangeOf(c);
-            for (int ri = 0; ri < CHART_RANGE_LABELS.length; ri++) {
-                final int ridx = ri;
-                boolean sel = ri == curRange;
-                TextView chip = Ui.tv(ctx, CHART_RANGE_LABELS[ri], 11, sel ? Ui.ACCENT : Ui.MUTED, true);
-                chip.setPadding(Ui.dp(ctx, 8), Ui.dp(ctx, 5), Ui.dp(ctx, 8), Ui.dp(ctx, 5));
-                chip.setBackground(sel ? Ui.bgStroke(Ui.CARD2, Ui.ACCENT, 9, 1, ctx) : Ui.bg(Ui.CARD2, 9, ctx));
-                LinearLayout.LayoutParams cl = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                cl.leftMargin = Ui.dp(ctx, 4);
-                chip.setOnClickListener(v -> cb.changeChartRange(c, ridx));
-                vrow.addView(chip, cl);
-            }
-            box.addView(vrow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (multiChart && !editMode) {
+            // combined/overlay: легенда серий (цвет, имя, текущее значение), период, общий график
+            box.addView(legendView(ctx, client.model, c));
+            box.addView(rangeChips(ctx, c, cb));
+            ChartView cv = new ChartView(ctx);
+            cv.setInteractive(true);
+            cv.setDrawBackground(false);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            clp.topMargin = Ui.dp(ctx, 4);
+            box.addView(cv, clp);
+            cb.bindChartTile(c, cv);
         } else {
-            box.addView(val);
-        }
-
-        if (chartable(c, client.model) && !editMode) {
-            if (c.chartOnly) {
-                // полноценная плитка-график: ось времени, тап/ведение — значение в точке
-                ChartView cv = new ChartView(ctx);
-                cv.setInteractive(true);
-                cv.setDrawBackground(false);
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-                clp.topMargin = Ui.dp(ctx, 6);
-                box.addView(cv, clp);
-                cb.bindChartTile(c, cv);
+            String vt = valueText(c, client.model);
+            TextView val = Ui.tv(ctx, vt, toggle ? 19 : 22, (toggle && on) ? Ui.ACCENT : Ui.TEXT, true);
+            val.setMaxLines(1);
+            val.setEllipsize(TextUtils.TruncateAt.END);
+            if (c.chartOnly && !editMode) {
+                // строка значения + переключатель периода графика
+                LinearLayout vrow = new LinearLayout(ctx);
+                vrow.setOrientation(LinearLayout.HORIZONTAL);
+                vrow.setGravity(Gravity.CENTER_VERTICAL);
+                vrow.addView(val, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                vrow.addView(rangeChips(ctx, c, cb), Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                box.addView(vrow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             } else {
-                TextView hint = Ui.tv(ctx, "график ›", 11, Ui.MUTED, false);
-                hint.setPadding(0, Ui.dp(ctx, 3), 0, 0);
-                box.addView(hint);
+                box.addView(val);
+            }
+
+            if (chartable(c, client.model) && !editMode) {
+                if (c.chartOnly) {
+                    // полноценная плитка-график: ось времени, тап/ведение — значение в точке
+                    ChartView cv = new ChartView(ctx);
+                    cv.setInteractive(true);
+                    cv.setDrawBackground(false);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                    clp.topMargin = Ui.dp(ctx, 6);
+                    box.addView(cv, clp);
+                    cb.bindChartTile(c, cv);
+                } else {
+                    TextView hint = Ui.tv(ctx, "график ›", 11, Ui.MUTED, false);
+                    hint.setPadding(0, Ui.dp(ctx, 3), 0, 0);
+                    box.addView(hint);
+                }
             }
         }
 

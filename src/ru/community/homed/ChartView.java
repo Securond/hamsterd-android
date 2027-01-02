@@ -9,41 +9,82 @@ import android.view.MotionEvent;
 import android.view.View;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Линейный график рекордера (Canvas) в духе веб-интерфейса HOMEd:
- * деления оси Y с подписями и единицей, несколько меток времени по X, сетка,
- * ступенчатая линия без заливки, тап/ведение — вертикальная линия, точка и подсказка.
+ * График рекордера (Canvas) в духе веб-интерфейса HOMEd: одна или несколько серий
+ * (режимы блока combined/overlay) на общей оси времени, деления Y с подписями и единицей,
+ * несколько меток времени по X, сетка, ступенчатая линия без заливки,
+ * тап/ведение — вертикальная линия, точки серий и подсказка со значениями всех серий.
  */
 public class ChartView extends View {
-    private long[] xs = new long[0];
-    private double[] ys = new double[0];
-    private boolean step = true;       // ступенчатый график (дискретные/сырые данные)
-    private boolean textData;
+    /** Палитра серий — как paletteColor() в homed-web. */
+    public static final int[] PALETTE = {
+            0xFF36A2EB, 0xFFFF6384, 0xFF4BC0C0, 0xFFFF9F40, 0xFF9966FF, 0xFFFFCD56, 0xFFC9CBCF
+    };
+
+    /** Описание серии мульти-графика. */
+    public static class Def {
+        public String key, name = "", unit = "";
+        public int color = Ui.ACCENT;
+        public boolean text;
+    }
+
+    private static class Ser {
+        String key = "", name = "", unit = "";
+        long[] xs = new long[0];
+        double[] ys = new double[0];
+        boolean text;
+        boolean step = true;
+        boolean loaded;
+        int color = PALETTE[0];   // одиночный график — тем же голубым, что и первая серия парного
+    }
+
+    private final List<Ser> series = new ArrayList<>();
+    private boolean overlay = false;    // true: каждая серия на своей шкале; false: общая шкала по единицам
     private boolean loading;
     private String emptyText = "Нет данных за выбранный период";
-    private String unit = "";
     private boolean interactive = false;
     private boolean drawBackground = true;
-    private int selIdx = -1;
+    private long selT = Long.MIN_VALUE;
     private SelCb selCb;
+    /** Автоскрытие подсказки: через 5 с после последнего касания графика. */
+    private static final long HIDE_SEL_MS = 5000L;
+    private final Runnable hideSel = new Runnable() {
+        @Override public void run() {
+            if (selT == Long.MIN_VALUE) return;
+            selT = Long.MIN_VALUE;
+            if (selCb != null) selCb.onSelect(Long.MIN_VALUE);
+            invalidate();
+        }
+    };
+    private long rangeT0 = Long.MIN_VALUE, rangeT1 = Long.MIN_VALUE;
 
-    /** Уведомление о выбранной точке (чтобы выбор пережил перестройку вьюхи). */
-    public interface SelCb { void onSelect(int idx); }
+    /** Уведомление о выбранном времени (чтобы выбор пережил перестройку вьюхи). */
+    public interface SelCb { void onSelect(long t); }
 
     public void setSelCb(SelCb cb) { selCb = cb; }
 
-    public void setSelection(int idx) {
-        selIdx = idx;
+    public void setSelection(long t) {
+        setSelection(t, HIDE_SEL_MS);
+    }
+
+    /** Выбрать точку и скрыть подсказку через remainingMs (миллисекунды от «сейчас»). */
+    public void setSelection(long t, long remainingMs) {
+        removeCallbacks(hideSel);
+        selT = t <= 0 ? Long.MIN_VALUE : t;
+        if (selT != Long.MIN_VALUE) postDelayed(hideSel, Math.max(0L, remainingMs));
         invalidate();
     }
 
     // геометрия последней отрисовки (для попадания пальцем)
     private float gPadL, gPadT, gPlotW, gPlotH;
     private long gT0, gT1;
-    private double gMin, gMax;
 
     private final Paint pLine = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pGrid = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -86,29 +127,95 @@ public class ChartView extends View {
         pBg.setColor(Ui.CARD);
         fmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
         fmtLong = new SimpleDateFormat("dd.MM HH:mm", Locale.getDefault());
+        series.add(new Ser());
     }
 
+    // ------------------------------------------------------------------ данные
+
+    /** Одна серия (обычный график). */
     public void setData(long[] xs, double[] ys, boolean textData) {
         setData(xs, ys, textData, textData);
     }
 
     public void setData(long[] xs, double[] ys, boolean textData, boolean stepData) {
-        this.xs = xs == null ? new long[0] : xs;
-        this.ys = ys == null ? new double[0] : ys;
-        this.textData = textData;
-        this.loading = false;
-        this.step = textData || stepData;
-        if (selIdx >= this.xs.length) selIdx = -1;
+        Ser s = series.size() == 1 ? series.get(0) : null;
+        if (s == null) {
+            series.clear();
+            s = new Ser();
+            series.add(s);
+        }
+        s.xs = xs == null ? new long[0] : xs;
+        s.ys = ys == null ? new double[0] : ys;
+        s.text = textData;
+        s.step = textData || stepData;
+        s.loaded = true;
+        loading = false;
+        invalidate();
+    }
+
+    /** Настроить несколько серий (combined/overlay). Данные — через putData(). */
+    public void configure(List<Def> defs) {
+        series.clear();
+        if (defs != null) {
+            for (Def df : defs) {
+                Ser s = new Ser();
+                s.key = df.key == null ? "" : df.key;
+                s.name = df.name == null ? "" : df.name;
+                s.unit = df.unit == null ? "" : df.unit;
+                s.color = df.color;
+                s.text = df.text;
+                series.add(s);
+            }
+        }
+        if (series.isEmpty()) series.add(new Ser());
+        selT = Long.MIN_VALUE;
+        loading = false;
+        invalidate();
+    }
+
+    public void putData(String key, long[] xs, double[] ys, boolean textData, boolean stepData) {
+        for (Ser s : series) {
+            if (s.key.equals(key == null ? "" : key)) {
+                s.xs = xs == null ? new long[0] : xs;
+                s.ys = ys == null ? new double[0] : ys;
+                s.text = textData;
+                s.step = textData || stepData;
+                s.loaded = true;
+                loading = false;
+                invalidate();
+                return;
+            }
+        }
+    }
+
+    public void setOverlay(boolean on) {
+        overlay = on;
         invalidate();
     }
 
     public void setLoading() {
         loading = true;
+        for (Ser s : series) {
+            s.loaded = false;
+            s.xs = new long[0];
+            s.ys = new double[0];
+        }
+        invalidate();
+    }
+
+    /** Ответа нет (таймаут/пусто): показать «нет данных». */
+    public void setEmpty() {
+        loading = false;
+        for (Ser s : series) {
+            s.loaded = true;
+            s.xs = new long[0];
+            s.ys = new double[0];
+        }
         invalidate();
     }
 
     public void setUnit(String unit) {
-        this.unit = unit == null ? "" : unit;
+        series.get(0).unit = unit == null ? "" : unit;
     }
 
     public void setInteractive(boolean on) {
@@ -120,24 +227,39 @@ public class ChartView extends View {
     }
 
     public void clearSelection() {
-        selIdx = -1;
-        if (selCb != null) selCb.onSelect(-1);
+        removeCallbacks(hideSel);
+        selT = Long.MIN_VALUE;
+        if (selCb != null) selCb.onSelect(Long.MIN_VALUE);
         invalidate();
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(hideSel);
+        super.onDetachedFromWindow();
+    }
+
+    /** Диапазон времени графика (ось X всегда [fromMs, toMs] — все серии синхронны по времени). */
     public void setRange(long fromMs, long toMs) {
+        rangeT0 = fromMs;
+        rangeT1 = toMs;
         long span = toMs - fromMs;
         longRange = span > 20L * 3600 * 1000;
         if (span > 2L * 86400 * 1000) fmt = new SimpleDateFormat("dd.MM", Locale.getDefault());
         else fmt = new SimpleDateFormat("HH:mm", Locale.getDefault());
     }
 
+    // ------------------------------------------------------------------ ввод
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (!interactive || xs.length == 0 || gPlotW <= 0) return false;
+        if (!interactive || gPlotW <= 0 || !anyPoints()) return false;
         int act = e.getActionMasked();
         if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_MOVE) {
             pickAt(e.getX());
+            // подсказка живёт 5 с после последнего касания
+            removeCallbacks(hideSel);
+            postDelayed(hideSel, HIDE_SEL_MS);
             return true;
         }
         if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
@@ -146,23 +268,49 @@ public class ChartView extends View {
         return super.onTouchEvent(e);
     }
 
+    private boolean anyPoints() {
+        for (Ser s : series) if (s.xs.length > 0) return true;
+        return false;
+    }
+
     private void pickAt(float x) {
         float fx = (x - gPadL) / gPlotW;
         if (fx < 0) fx = 0;
         if (fx > 1) fx = 1;
         long t = gT0 + (long) ((gT1 - gT0) * (double) fx);
-        int lo = 0, hi = xs.length - 1;
-        while (lo < hi) {
-            int mid = (lo + hi) >>> 1;
-            if (xs[mid] < t) lo = mid + 1; else hi = mid;
+        // ближайшая по времени точка среди всех серий — выбор синхронный для всех графиков
+        long best = Long.MIN_VALUE, bestD = Long.MAX_VALUE;
+        for (Ser s : series) {
+            if (s.xs.length == 0) continue;
+            int i = lowerBound(s.xs, t);
+            for (int k = Math.max(0, i - 1); k <= Math.min(s.xs.length - 1, i); k++) {
+                long dist = Math.abs(s.xs[k] - t);
+                if (dist < bestD) { bestD = dist; best = s.xs[k]; }
+            }
         }
-        int idx = lo;
-        if (idx > 0 && Math.abs(xs[idx - 1] - t) < Math.abs(xs[idx] - t)) idx--;
-        if (idx != selIdx) {
-            selIdx = idx;
-            if (selCb != null) selCb.onSelect(selIdx);
+        if (best == Long.MIN_VALUE) return;
+        if (best != selT) {
+            selT = best;
+            if (selCb != null) selCb.onSelect(selT);
             invalidate();
         }
+    }
+
+    private static int lowerBound(long[] a, long t) {
+        int lo = 0, hi = a.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (a[mid] < t) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    }
+
+    /** Индекс значения серии на момент t: последняя точка не позже t (если раньше всех — первая). */
+    private static int valueIndexAt(Ser s, long t) {
+        if (s.xs.length == 0) return -1;
+        int i = lowerBound(s.xs, t + 1) - 1;
+        if (i < 0) i = 0;
+        return i;
     }
 
     /** «Красивый» шаг для числовой оси (1/2/2.5/5/10 × 10^n). */
@@ -193,8 +341,8 @@ public class ChartView extends View {
         return cand[cand.length - 1];
     }
 
-    private String yLabel(double v, double stepY) {
-        if (textData) return v >= 0.5 ? "да" : "нет";
+    private String yLabel(double v, double stepY, boolean text) {
+        if (text) return v >= 0.5 ? "да" : "нет";
         if (stepY >= 1) {
             if (Math.abs(v - Math.rint(v)) < 1e-9) return String.valueOf((long) Math.rint(v));
             return String.format(Locale.US, "%.1f", v);
@@ -203,6 +351,8 @@ public class ChartView extends View {
         return String.format(Locale.US, "%." + dec + "f", v);
     }
 
+    // ------------------------------------------------------------------ отрисовка
+
     @Override
     protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
@@ -210,53 +360,101 @@ public class ChartView extends View {
         if (drawBackground) {
             c.drawRoundRect(new RectF(0, 0, w, h), 14 * d, 14 * d, pBg);
         }
-        if (loading) {
+        if (!anyPoints()) {
+            boolean anyLoaded = false;
+            for (Ser s : series) if (s.loaded) anyLoaded = true;
             pText.setTextAlign(Paint.Align.CENTER);
-            c.drawText("загрузка…", w / 2f, h / 2f, pText);
-            return;
-        }
-        if (xs.length == 0) {
-            pText.setTextAlign(Paint.Align.CENTER);
-            c.drawText(emptyText, w / 2f, h / 2f, pText);
+            c.drawText((loading && !anyLoaded) ? "загрузка…" : emptyText, w / 2f, h / 2f, pText);
             return;
         }
 
-        double minV = Double.MAX_VALUE, maxV = -Double.MAX_VALUE;
-        for (double y : ys) {
-            if (y < minV) minV = y;
-            if (y > maxV) maxV = y;
+        int n = series.size();
+        // группы осей: overlay — у каждой серии своя; combined — общая у серий с одной единицей
+        int[] gid = new int[n];
+        Map<String, Integer> gmap = new LinkedHashMap<>();
+        int ng = 0;
+        for (int i = 0; i < n; i++) {
+            Ser s = series.get(i);
+            String gk = overlay ? ("#" + i) : ("u:" + s.unit);
+            Integer g = gmap.get(gk);
+            if (g == null) { g = ng++; gmap.put(gk, g); }
+            gid[i] = g;
         }
-        if (textData) { minV = 0; maxV = 1; }
-        if (minV == maxV) { minV -= 1; maxV += 1; }
-
-        double stepY = niceStep(maxV - minV, 5);
-        double y0 = Math.floor(minV / stepY + 1e-9) * stepY;
-        double y1 = Math.ceil(maxV / stepY - 1e-9) * stepY;
-        if (y1 <= y0) y1 = y0 + stepY;
-        int nY = (int) Math.round((y1 - y0) / stepY) + 1;
-        if (nY < 2) { nY = 2; y1 = y0 + stepY; }
-        if (nY > 12) nY = 12;
-
-        // подписи Y и ширина поля под них
-        String[] labels = new String[nY];
-        float maxLblW = 0;
-        for (int i = 0; i < nY; i++) {
-            double v = y0 + stepY * i;
-            String s = yLabel(v, stepY);
-            if (i == nY - 1 && !unit.isEmpty() && !textData) s = s + " " + unit;
-            labels[i] = s;
-            float tw = pText.measureText(s);
-            if (tw > maxLblW) maxLblW = tw;
+        double[] gMin = new double[ng], gMax = new double[ng];
+        java.util.Arrays.fill(gMin, Double.MAX_VALUE);
+        java.util.Arrays.fill(gMax, -Double.MAX_VALUE);
+        int[] gColor = new int[ng];
+        String[] gUnit = new String[ng];
+        boolean[] gText = new boolean[ng];
+        java.util.Arrays.fill(gText, true);
+        for (int i = 0; i < n; i++) {
+            Ser s = series.get(i);
+            int g = gid[i];
+            if (gColor[g] == 0) { gColor[g] = s.color; gUnit[g] = s.unit; }
+            if (!s.text) gText[g] = false;
+            for (double y : s.ys) {
+                if (y < gMin[g]) gMin[g] = y;
+                if (y > gMax[g]) gMax[g] = y;
+            }
+        }
+        double[] gStep = new double[ng], gY0 = new double[ng], gY1 = new double[ng];
+        int[] gNy = new int[ng];
+        String[][] gLabels = new String[ng][];
+        float[] gLabelW = new float[ng];
+        for (int g = 0; g < ng; g++) {
+            double mn = gMin[g], mx = gMax[g];
+            if (mn == Double.MAX_VALUE) { mn = 0; mx = 1; }
+            if (gText[g]) { mn = 0; mx = 1; }
+            if (mn == mx) { mn -= 1; mx += 1; }
+            double st = niceStep(mx - mn, 5);
+            double y0 = Math.floor(mn / st + 1e-9) * st;
+            double y1 = Math.ceil(mx / st - 1e-9) * st;
+            if (y1 <= y0) y1 = y0 + st;
+            int ny = (int) Math.round((y1 - y0) / st) + 1;
+            if (ny < 2) { ny = 2; y1 = y0 + st; }
+            if (ny > 12) ny = 12;
+            gStep[g] = st;
+            gY0[g] = y0;
+            gY1[g] = y1;
+            gNy[g] = ny;
+            String[] labels = new String[ny];
+            float maxW = 0;
+            String unit = gUnit[g] == null ? "" : gUnit[g];
+            for (int i = 0; i < ny; i++) {
+                double v = y0 + st * i;
+                String s = yLabel(v, st, gText[g]);
+                if (i == ny - 1 && !gText[g] && !unit.isEmpty()) s = s + " " + unit;
+                labels[i] = s;
+                float tw = pText.measureText(s);
+                if (tw > maxW) maxW = tw;
+            }
+            gLabels[g] = labels;
+            gLabelW[g] = maxW;
         }
 
-        float padL = Math.max(8 * d, maxLblW + 8 * d);
-        float padR = 10 * d, padT = 8 * d, padB = 20 * d;
+        float padL = Math.max(8 * d, gLabelW[0] + 8 * d);
+        float padR = 10 * d;
+        if (ng > 1 && gLabelW[1] > 0) padR = Math.max(10 * d, gLabelW[1] + 8 * d);
+        float padT = 8 * d, padB = 20 * d;
         float plotW = w - padL - padR;
         float plotH = h - padT - padB;
         if (plotW <= 0 || plotH <= 0) return;
 
-        long t0 = xs[0], t1 = xs[xs.length - 1];
-        if (t1 <= t0) t1 = t0 + 1;
+        long t0, t1;
+        if (rangeT0 != Long.MIN_VALUE && rangeT1 > rangeT0) {
+            t0 = rangeT0;
+            t1 = rangeT1;
+        } else {
+            t0 = Long.MAX_VALUE;
+            t1 = Long.MIN_VALUE;
+            for (Ser s : series) {
+                if (s.xs.length == 0) continue;
+                if (s.xs[0] < t0) t0 = s.xs[0];
+                long e = s.xs[s.xs.length - 1];
+                if (e > t1) t1 = e;
+            }
+            if (t1 <= t0) t1 = t0 + 1;
+        }
 
         gPadL = padL;
         gPadT = padT;
@@ -264,18 +462,27 @@ public class ChartView extends View {
         gPlotH = plotH;
         gT0 = t0;
         gT1 = t1;
-        gMin = y0;
-        gMax = y1;
 
         float baseY = padT + plotH;
 
-        // горизонтальная сетка + подписи Y
+        // горизонтальная сетка + подписи Y (левая ось — группа 0)
         pText.setTextAlign(Paint.Align.RIGHT);
-        for (int i = 0; i < nY; i++) {
-            double v = y0 + stepY * i;
-            float y = padT + plotH * (float) (1 - (v - y0) / (y1 - y0));
+        for (int i = 0; i < gNy[0]; i++) {
+            double v = gY0[0] + gStep[0] * i;
+            float y = padT + plotH * (float) (1 - (v - gY0[0]) / (gY1[0] - gY0[0]));
             c.drawLine(padL, y, w - padR, y, pGrid);
-            c.drawText(labels[i], padL - 5 * d, y + 3.6f * d, pText);
+            c.drawText(gLabels[0][i], padL - 5 * d, y + 3.6f * d, pText);
+        }
+        // правая ось (группа 1) — своим цветом
+        if (ng > 1) {
+            pText.setTextAlign(Paint.Align.LEFT);
+            pText.setColor(gColor[1]);
+            for (int i = 0; i < gNy[1]; i++) {
+                double v = gY0[1] + gStep[1] * i;
+                float y = padT + plotH * (float) (1 - (v - gY0[1]) / (gY1[1] - gY0[1]));
+                c.drawText(gLabels[1][i], w - padR + 5 * d, y + 3.6f * d, pText);
+            }
+            pText.setColor(Ui.MUTED);
         }
 
         // вертикальная сетка + подписи X
@@ -292,34 +499,68 @@ public class ChartView extends View {
             c.drawText(fX.format(new Date(tt)), x, h - 5 * d, pText);
         }
 
-        // линия (ступенчатая для сырых данных, без заливки)
-        Path path = new Path();
-        for (int i = 0; i < xs.length; i++) {
-            float x = padL + plotW * (float) ((double) (xs[i] - t0) / (t1 - t0));
-            float y = padT + plotH * (1f - (float) ((ys[i] - y0) / (y1 - y0)));
-            if (i == 0) {
-                path.moveTo(x, y);
-            } else if (step) {
-                float py = padT + plotH * (1f - (float) ((ys[i - 1] - y0) / (y1 - y0)));
-                path.lineTo(x, py);
-                path.lineTo(x, y);
-            } else {
-                path.lineTo(x, y);
+        // линии серий (ступенчатые для сырых данных, без заливки) — в пределах поля графика
+        c.save();
+        c.clipRect(padL, padT, w - padR, baseY);
+        for (int i = 0; i < n; i++) {
+            Ser s = series.get(i);
+            if (s.xs.length == 0) continue;
+            int g = gid[i];
+            double ys = gY1[g] - gY0[g];
+            if (ys <= 0) ys = 1;
+            pLine.setColor(s.color);
+            // одиночный график — линия тоньше, как у парных (у плотных сырых данных она иначе выглядит толстой)
+            pLine.setStrokeWidth((n == 1 ? 1.0f : 1.4f) * d);
+            Path path = new Path();
+            for (int k = 0; k < s.xs.length; k++) {
+                float x = padL + plotW * (float) ((double) (s.xs[k] - t0) / (t1 - t0));
+                float y = padT + plotH * (1f - (float) ((s.ys[k] - gY0[g]) / ys));
+                if (k == 0) {
+                    path.moveTo(x, y);
+                } else if (s.step) {
+                    float py = padT + plotH * (1f - (float) ((s.ys[k - 1] - gY0[g]) / ys));
+                    path.lineTo(x, py);
+                    path.lineTo(x, y);
+                } else {
+                    path.lineTo(x, y);
+                }
+            }
+            c.drawPath(path, pLine);
+        }
+
+        // выбранное время (тап/палец): крест и точки всех серий
+        if (selT != Long.MIN_VALUE && selT >= t0 && selT <= t1) {
+            float x = padL + plotW * (float) ((double) (selT - t0) / (t1 - t0));
+            c.drawLine(x, padT, x, baseY, pCross);
+            for (int i = 0; i < n; i++) {
+                Ser s = series.get(i);
+                int k = valueIndexAt(s, selT);
+                if (k < 0) continue;
+                int g = gid[i];
+                double ys = gY1[g] - gY0[g];
+                if (ys <= 0) ys = 1;
+                float y = padT + plotH * (1f - (float) ((s.ys[k] - gY0[g]) / ys));
+                pDot.setColor(s.color);
+                c.drawCircle(x, y, 3.4f * d, pDot);
+                c.drawCircle(x, y, 1.6f * d, pBg);
             }
         }
-        c.drawPath(path, pLine);
+        c.restore();
 
-        // выбранная точка (тап/палец)
-        if (selIdx >= 0 && selIdx < xs.length) {
-            int i = selIdx;
-            float x = padL + plotW * (float) ((double) (xs[i] - t0) / (t1 - t0));
-            float y = padT + plotH * (1f - (float) ((ys[i] - y0) / (y1 - y0)));
-            c.drawLine(x, padT, x, baseY, pCross);
-            c.drawCircle(x, y, 3.4f * d, pDot);
-            c.drawCircle(x, y, 1.6f * d, pBg);
+        if (selT != Long.MIN_VALUE && selT >= t0 && selT <= t1) {
+            drawTooltip(c, w, padL, padR, padT, dateFmt);
+        }
+    }
 
-            String val = textData ? (ys[i] > 0.5 ? "да" : "нет") : (fmtNum(ys[i]) + (unit.isEmpty() ? "" : " " + unit));
-            String when = (longRange || dateFmt) ? fmtLong.format(new Date(xs[i])) : fmt.format(new Date(xs[i]));
+    private void drawTooltip(Canvas c, int w, float padL, float padR, float padT, boolean dateFmt) {
+        String when = (longRange || dateFmt) ? fmtLong.format(new Date(selT)) : fmt.format(new Date(selT));
+        int n = series.size();
+        if (n <= 1) {
+            Ser s = series.get(0);
+            int i = valueIndexAt(s, selT);
+            if (i < 0) return;
+            String val = s.text ? (s.ys[i] > 0.5 ? "да" : "нет")
+                    : (fmtNum(s.ys[i]) + (s.unit == null || s.unit.isEmpty() ? "" : " " + s.unit));
             String label = when + "  ·  " + val;
             float tw = pReadText.measureText(label);
             float bw = tw + 18 * d, bh = 22 * d;
@@ -329,6 +570,46 @@ public class ChartView extends View {
             float by = padT + 2 * d;
             c.drawRoundRect(new RectF(bx, by, bx + bw, by + bh), 11 * d, 11 * d, pReadBg);
             c.drawText(label, bx + 9 * d, by + 15.5f * d, pReadText);
+            return;
+        }
+        // мульти-серия: время + строка на каждую серию (точка цветом серии)
+        int lines = 1;
+        String[] texts = new String[n];
+        int[] cols = new int[n];
+        int[] idxs = new int[n];
+        for (int i = 0; i < n; i++) {
+            Ser s = series.get(i);
+            idxs[i] = valueIndexAt(s, selT);
+            if (idxs[i] < 0) continue;
+            String val = s.text ? (s.ys[idxs[i]] > 0.5 ? "да" : "нет")
+                    : (fmtNum(s.ys[idxs[i]]) + (s.unit == null || s.unit.isEmpty() ? "" : " " + s.unit));
+            String nm = s.name == null || s.name.isEmpty() ? "" : s.name + ": ";
+            texts[i] = nm + val;
+            cols[i] = s.color;
+            lines++;
+        }
+        float lineH = 17f * d;
+        float maxW = pReadText.measureText(when);
+        float dotW = 8 * d, gapW = 5 * d;
+        for (int i = 0; i < n; i++) {
+            if (texts[i] == null) continue;
+            float tw = dotW + gapW + pReadText.measureText(texts[i]);
+            if (tw > maxW) maxW = tw;
+        }
+        float bw = maxW + 20 * d, bh = 9 * d + lines * lineH;
+        float bx = (w - bw) / 2f;
+        if (bx < padL) bx = padL;
+        if (bx + bw > w - padR) bx = w - padR - bw;
+        float by = padT + 2 * d;
+        c.drawRoundRect(new RectF(bx, by, bx + bw, by + bh), 11 * d, 11 * d, pReadBg);
+        float ty = by + 15f * d;
+        c.drawText(when, bx + 10 * d, ty, pReadText);
+        for (int i = 0; i < n; i++) {
+            if (texts[i] == null) continue;
+            ty += lineH;
+            pDot.setColor(cols[i]);
+            c.drawCircle(bx + 13 * d, ty - 4f * d, 3.2f * d, pDot);
+            c.drawText(texts[i], bx + 13 * d + dotW + gapW, ty, pReadText);
         }
     }
 

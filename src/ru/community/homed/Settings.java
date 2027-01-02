@@ -72,6 +72,11 @@ public class Settings {
         return p.getString("grid_" + serviceKey, null);
     }
 
+    /** Версия сохранённой раскладки (для разовых миграций высоты/вида плиток). */
+    public int gridVersion(String serviceKey) { return p.getInt("gridver_" + serviceKey, 0); }
+
+    public void saveGridVersion(String serviceKey, int v) { p.edit().putInt("gridver_" + serviceKey, v).apply(); }
+
     public String autoDraft() {
         return p.getString("auto_draft", null);
     }
