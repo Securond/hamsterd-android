@@ -62,5 +62,5 @@
 
 Архитектуру устройства показывает `opkg print-architecture` (opkg), `/etc/apk/arch` (apk) или
 `dpkg --print-architecture` (Debian). Приложение HAMSTERd при установке агента из настроек само
-выбирает формат и файл под архитектуру homed. Все пакеты также лежат на
-https://push.bond-ma.ru/agent/ . Обновление сохраняет конфиг `/etc/homed/homed-push.conf`.
+выбирает формат и файл под архитектуру homed. Обновление сохраняет конфиг
+`/etc/homed/homed-push.conf`.
