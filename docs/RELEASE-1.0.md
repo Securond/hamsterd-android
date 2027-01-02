@@ -51,14 +51,19 @@
 
 ## Скриншоты
 
-| | |
-|---|---|
-| ![Уведомления в шторке](screenshots/release-1.0/push-shade-grouped.jpg) | ![Уведомление с фото камеры](screenshots/release-1.0/push-photo-notification.jpg) |
-| Сгруппированные уведомления в шторке — с кадрами камеры и без | Уведомление с кадром камеры (раскрытое) |
-| ![Пришедшие уведомления](screenshots/release-1.0/incoming-push-list.jpg) | ![Дашборд с плиткой камеры](screenshots/release-1.0/dashboard-camera.jpg) |
-| «Пришедшие уведомления (N)» при открытии приложения | Дашборд с плиткой камеры |
-| ![Полный экран камеры](screenshots/release-1.0/camera-fullscreen.jpg) | ![Режим ⛶](screenshots/release-1.0/camera-immersive.jpg) |
-| Полный экран: живой поток WebRTC, зум, ⛶ | Полноэкранный режим ⛶ — без заголовка и системных панелей |
+<table>
+<tr>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/push-shade-grouped.jpg"><img src="screenshots/release-1.0/thumbs/push-shade-grouped.jpg" width="220" alt="Сгруппированные уведомления в шторке"></a><br><sub>Сгруппированные уведомления в шторке</sub></td>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/push-photo-notification.jpg"><img src="screenshots/release-1.0/thumbs/push-photo-notification.jpg" width="220" alt="Уведомление с кадром камеры"></a><br><sub>Уведомление с кадром камеры</sub></td>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/incoming-push-list.jpg"><img src="screenshots/release-1.0/thumbs/incoming-push-list.jpg" width="220" alt="«Пришедшие уведомления» при открытии приложения"></a><br><sub>«Пришедшие уведомления» при открытии приложения</sub></td>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/dashboard-camera.jpg"><img src="screenshots/release-1.0/thumbs/dashboard-camera.jpg" width="220" alt="Дашборд с плиткой камеры"></a><br><sub>Дашборд с плиткой камеры</sub></td>
+</tr>
+<tr>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/camera-fullscreen.jpg"><img src="screenshots/release-1.0/thumbs/camera-fullscreen.jpg" width="220" alt="Полный экран: живой поток WebRTC, зум, ⛶"></a><br><sub>Полный экран: живой поток WebRTC, зум, ⛶</sub></td>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/camera-immersive.jpg"><img src="screenshots/release-1.0/thumbs/camera-immersive.jpg" width="220" alt="Режим ⛶ — без заголовка и системных панелей"></a><br><sub>Режим ⛶ — без заголовка и системных панелей</sub></td>
+<td align="center" valign="top"><a href="screenshots/release-1.0/thumbs/push-agent-update.jpg"><img src="screenshots/release-1.0/thumbs/push-agent-update.jpg" width="220" alt="Настройки push: обновление агента на HOMEd"></a><br><sub>Настройки push: обновление агента на HOMEd</sub></td>
+</tr>
+</table>
 
 ## Установка
 
