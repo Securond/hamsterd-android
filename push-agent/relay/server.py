@@ -45,6 +45,10 @@ MAX_NAME = 64
 MAX_TITLE = 200
 MAX_BODY_TEXT = 2000
 MAX_TOKENS_PER_INSTALL = 20
+IMG_DIR = os.environ.get("HOMED_PUSH_IMG", os.path.join(BASE_DIR, "img"))
+IMG_MAX_BYTES = 1024 * 1024     # изображение к пушу (JPEG), больше — отбрасываем
+IMG_MAX_AGE = 3 * 86400         # картинки живут 3 дня
+PUBLIC_BASE = os.environ.get("HOMED_PUSH_PUBLIC", "https://push.bond-ma.ru")
 
 _lock = threading.RLock()
 
@@ -224,17 +228,14 @@ def fcm_send(token, title, body, data=None):
     d = {str(k): str(v) for k, v in (data or {}).items()}
     d.setdefault("title", title)
     d.setdefault("body", body)
+    # DATA-ONLY: без блока notification, чтобы приложение само показывало уведомление
+    # (и могло запомнить пуш для списка «пришедшие уведомления» при открытии приложения).
     msg = {
         "message": {
             "token": token,
-            "notification": {"title": title, "body": body},
             "data": d,
             "android": {
                 "priority": "high",
-                "notification": {
-                    "channel_id": "homed",
-                    "sound": "default",
-                },
             },
         }
     }
@@ -341,6 +342,23 @@ def _periodic_prune(now):
             q = dct[k]
             if not q or now - q[-1] > win:
                 del dct[k]
+
+
+def prune_images():
+    """Удалить старые картинки к пушам (старше IMG_MAX_AGE)."""
+    try:
+        now = time.time()
+        for name in os.listdir(IMG_DIR):
+            if not name.endswith(".jpg"):
+                continue
+            fp = os.path.join(IMG_DIR, name)
+            try:
+                if now - os.stat(fp).st_mtime > IMG_MAX_AGE:
+                    os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def rate_ok(install_id):
@@ -511,7 +529,29 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._reply(200, {"ok": True})
             return
+        if path.startswith("/v1/img/") and path.endswith(".jpg"):
+            self._serve_image(path[len("/v1/img/"):-4])
+            return
         self._reply(404, {"ok": False, "error": "not found"})
+
+    def _serve_image(self, img_id):
+        import re
+        if not re.match(r"^[A-Za-z0-9_-]{8,32}$", img_id or ""):
+            self._reply(404, {"ok": False, "error": "not found"})
+            return
+        fp = os.path.join(IMG_DIR, img_id + ".jpg")
+        try:
+            with open(fp, "rb") as f:
+                data = f.read()
+        except OSError:
+            self._reply(404, {"ok": False, "error": "not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=259200")
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -521,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/crash":
             self._handle_crash()
             return
-        if path not in ("/v1/register", "/v1/notify"):
+        if path not in ("/v1/register", "/v1/notify", "/v1/image"):
             self.close_connection = True
             self._reply(404, {"ok": False, "error": "not found"})
             return
@@ -534,6 +574,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._reply(429, {"ok": False, "error": "rate limited"})
             return
+        if path == "/v1/image":
+            self._handle_image(install)
+            return
         obj, err = self._read_json()
         if err:
             self._reply(400, {"ok": False, "error": err})
@@ -542,6 +585,38 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_register(install, obj)
         else:
             self._handle_notify(install, obj)
+
+    def _handle_image(self, install):
+        """Загрузка JPEG-картинки к пушу (тело запроса — сам JPEG). Возвращает публичный URL."""
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = 0
+        if n <= 0 or n > IMG_MAX_BYTES:
+            self._reply(400, {"ok": False, "error": "bad size"})
+            return
+        data = self.rfile.read(n)
+        if len(data) < 100 or data[:2] != b"\xff\xd8":
+            self._reply(400, {"ok": False, "error": "not jpeg"})
+            return
+        try:
+            os.makedirs(IMG_DIR, mode=0o755, exist_ok=True)
+        except OSError:
+            self._reply(500, {"ok": False, "error": "storage"})
+            return
+        img_id = secrets.token_urlsafe(9)
+        fp = os.path.join(IMG_DIR, img_id + ".jpg")
+        try:
+            with open(fp, "wb") as f:
+                f.write(data)
+            os.chmod(fp, 0o644)
+        except OSError:
+            self._reply(500, {"ok": False, "error": "storage"})
+            return
+        if secrets.randbelow(10) == 0:
+            prune_images()
+        log("image from %s: id=%s %d bytes" % (install["id"], img_id, len(data)))
+        self._reply(200, {"ok": True, "id": img_id, "url": PUBLIC_BASE + "/v1/img/" + img_id + ".jpg"})
 
     def _handle_enroll(self):
         """Самовыдача установки без авторизации: ключ показывается один раз, хранится хэш."""

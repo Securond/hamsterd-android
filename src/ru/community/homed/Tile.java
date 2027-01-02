@@ -39,6 +39,8 @@ public class Tile {
         int chartRangeOf(Card c);
         void changeChartRange(Card c, int idx);
         void toggleGroup(Card c);
+        void bindCameraTile(Card c, CameraView view);
+        void openCamera(Card c);
     }
 
     /** Диапазоны времени графика (индексы согласованы с RANGES в MainView). */
@@ -62,6 +64,9 @@ public class Tile {
         public String expose;       // может быть null
         public String titleOverride;
         public boolean chartOnly;
+        // плитка-камера (сервис HOMEd camera): device id устройства камеры
+        public boolean cameraOnly;
+        public String cameraId = "";
         // мульти-график: несколько серий в одном графике (chart: combined/overlay)
         public java.util.List<ChartSeries> chartSeries;
         public boolean chartOverlay;          // overlay: у каждой серии своя ось Y; combined — общая у серий с одной единицей
@@ -78,6 +83,7 @@ public class Tile {
 
         public boolean valid() {
             if (deviceGroup) return dev != null;
+            if (cameraOnly) return cameraId != null && !cameraId.isEmpty();
             if (chartOnly) {
                 if (chartSeries != null) {
                     for (ChartSeries s : chartSeries) {
@@ -116,6 +122,11 @@ public class Tile {
 
     public static Card resolve(Model model, String key) {
         if (key == null) return null;
+        if (key.startsWith("camera:")) {
+            String id = key.substring(7);
+            if (id.isEmpty()) return null;
+            return cameraCard(id, null);
+        }
         if (key.startsWith("dev:")) {
             String rest = key.substring(4);
             int bar = rest.indexOf('|');
@@ -203,6 +214,19 @@ public class Tile {
         c.ep = d.endpoint(c.endpointId);
         c.endpointStr = Model.endpointOf(s, d, c.endpointId);
         c.key = makeKey(s.key, d.id, c.endpointId, property);
+        return c;
+    }
+
+    /** Плитка-камера (сервис HOMEd camera): deviceId — id устройства камеры. */
+    public static Card cameraCard(String deviceId, String titleOverride) {
+        Card c = new Card();
+        c.cameraOnly = true;
+        c.cameraId = deviceId;
+        c.titleOverride = titleOverride;
+        c.serviceKey = "camera";
+        c.deviceId = deviceId;
+        c.endpointId = "common";
+        c.key = "camera:" + deviceId;
         return c;
     }
 
@@ -333,6 +357,15 @@ public class Tile {
 
     public static String title(Card c, Model model) {
         if (!TextUtils.isEmpty(c.titleOverride)) return c.titleOverride;
+        if (c.cameraOnly) {
+            Model.Service cam = model != null ? model.services.get("camera") : null;
+            if (cam != null) {
+                for (Model.Device d : cam.devices.values()) {
+                    if (c.cameraId.equals(d.id) || c.cameraId.equals(d.name)) return d.name;
+                }
+            }
+            return "Камера";
+        }
         if (c.deviceGroup) return c.dev != null ? c.dev.name : c.deviceId;
         if (c.chartOnly) {
             if (c.chartSeries != null && !c.chartSeries.isEmpty()) {
@@ -395,8 +428,8 @@ public class Tile {
     }
 
     public static boolean chartable(Card c, Model model) {
+        if (c != null && (c.chartOnly || c.cameraOnly)) return c.chartOnly;
         if (c == null || c.endpointStr == null) return false;
-        if (c.chartOnly) return true;
         return model.hasRecorder(c.endpointStr, c.property);
     }
 
@@ -525,6 +558,51 @@ public class Tile {
         return box;
     }
 
+    // ---------- плитка-камера ----------
+
+    /** Плитка-камера: заголовок (в правке — с крестиком) и живой кадр; тап — на весь экран. */
+    public static View buildCamera(Context ctx, final Card c, final boolean editMode, final Callbacks cb) {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = Ui.dp(ctx, 6);
+        box.setPadding(pad, pad, pad, pad);
+        box.setBackground(Ui.bg(0xFF0B0E12, 16, ctx));
+
+        LinearLayout top = new LinearLayout(ctx);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = Ui.tv(ctx, title(c, null), 12, 0xFFB9C3D0, false);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(Ui.dp(ctx, 4), 0, 0, 0);
+        top.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (editMode) {
+            TextView x = Ui.tv(ctx, "✕", 16, Ui.RED, true);
+            x.setPadding(Ui.dp(ctx, 8), 0, Ui.dp(ctx, 4), 0);
+            x.setOnClickListener(v -> cb.removeCard(c));
+            top.addView(x);
+        }
+        LinearLayout.LayoutParams tlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.bottomMargin = Ui.dp(ctx, 4);
+        box.addView(top, tlp);
+
+        CameraView cv = new CameraView(ctx);
+        box.addView(cv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        cb.bindCameraTile(c, cv);
+
+        if (editMode) {
+            box.setOnClickListener(v -> { android.util.Log.d("HOMEd", "tile click edit " + c.key); cb.resizeCard(c); });
+            box.setOnLongClickListener(v -> {
+                ClipData data = ClipData.newPlainText("homed-tile", c.key);
+                v.startDragAndDrop(data, new View.DragShadowBuilder(v), c.key, 0);
+                return true;
+            });
+        } else {
+            box.setOnClickListener(v -> cb.openCamera(c));
+        }
+        return box;
+    }
+
     // ---------- построение вида ----------
 
     /** Чипы периода графика (1ч/2ч/8ч/24ч/7д/30д/1г — диапазоны как у HOMEd + 1ч). */
@@ -581,6 +659,7 @@ public class Tile {
 
     public static View build(Context ctx, HomedClient client, Card c, boolean editMode, Callbacks cb) {
         if (c.deviceGroup) return buildDeviceGroup(ctx, client, c, editMode, cb);
+        if (c.cameraOnly) return buildCamera(ctx, c, editMode, cb);
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = Ui.dp(ctx, 12);

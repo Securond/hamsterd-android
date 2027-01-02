@@ -14,7 +14,11 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     /** Extras интента уведомления (наш Push.show кладёт их в PendingIntent). */
     public static final String EXTRA_PUSH_TITLE = "homed_push_title";
     public static final String EXTRA_PUSH_BODY = "homed_push_body";
+    public static final String EXTRA_PUSH_ID = "homed_push_id";
+    public static final String EXTRA_NOTIFY_ID = "homed_notify_id";
     public static final String EXTRA_OPEN_QS = "homed_open_qs";
+
+    private boolean unreadDialogShowing = false;
 
     private static volatile WeakReference<MainActivity> foreground = new WeakReference<>(null);
 
@@ -89,23 +93,32 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
     protected void onResume() {
         super.onResume();
         foreground = new WeakReference<>(this);
+        if (mainView != null) mainView.setAppActive(true);
+        ui.postDelayed(this::showUnreadPushes, 500);
     }
 
     @Override
     protected void onPause() {
         if (foreground.get() == this) foreground = new WeakReference<>(null);
+        if (mainView != null) mainView.setAppActive(false);
         super.onPause();
     }
 
-    /** Пуш пришёл, пока приложение открыто: сразу показать плашку (без тапа по уведомлению). */
-    public static void deliverPushToForeground(String title, String body) {
+    /** Пуш пришёл, пока приложение открыто: сразу показать плашку (без тапа по уведомлению). @return true, если показана. */
+    public static boolean deliverPushToForeground(String title, String body) {
+        return deliverPushToForeground(title, body, null);
+    }
+
+    /** То же, но с картинкой (может быть null). */
+    public static boolean deliverPushToForeground(String title, String body, final android.graphics.Bitmap bmp) {
         final MainActivity a = foreground.get();
-        if (a == null || a.isFinishing() || a.isDestroyed()) return;
-        if (body == null || body.trim().isEmpty()) return;
+        if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+        if (body == null || body.trim().isEmpty()) return false;
         final String t = (title == null || title.trim().isEmpty()) ? "HAMSTERd" : title;
         a.ui.post(() -> {
-            if (!a.isFinishing() && !a.isDestroyed() && foreground.get() == a) a.showPushBanner(t, body);
+            if (!a.isFinishing() && !a.isDestroyed() && foreground.get() == a) a.showPushBanner(t, body, bmp);
         });
+        return true;
     }
 
     /** Достать текст уведомления из интента (наш Push.show или FCM SDK) и показать плашку. */
@@ -123,6 +136,8 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
             }
         } catch (Throwable ignored) { }
         try {
+            long pushId = it.getLongExtra(EXTRA_PUSH_ID, -1L);
+            int notifyId = it.getIntExtra(EXTRA_NOTIFY_ID, 0);
             String title = strExtra(it, EXTRA_PUSH_TITLE);
             String body = strExtra(it, EXTRA_PUSH_BODY);
             if (body == null || body.trim().isEmpty()) {
@@ -130,23 +145,92 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
                 if (title == null) title = firstNonEmpty(strExtra(it, "gcm.n.title"), strExtra(it, "title"));
                 body = firstNonEmpty(strExtra(it, "gcm.n.body"), strExtra(it, "body"), strExtra(it, "message"));
             }
-            if (body == null || body.trim().isEmpty()) return;
-            if (title == null || title.trim().isEmpty()) title = "HAMSTERd";
             // Убрать уведомление, чтобы не висело после тапа
             try {
                 android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                if (nm != null) nm.cancel(Push.NOTIFY_ID);
+                if (nm != null) nm.cancel(notifyId > 0 ? notifyId : Push.NOTIFY_ID);
             } catch (Throwable ignored) { }
             // Интент больше не несёт текст (чтобы не показать плашку повторно)
             it.removeExtra(EXTRA_PUSH_TITLE);
             it.removeExtra(EXTRA_PUSH_BODY);
+            it.removeExtra(EXTRA_PUSH_ID);
+            it.removeExtra(EXTRA_NOTIFY_ID);
             it.removeExtra("gcm.n.title");
             it.removeExtra("gcm.n.body");
             it.removeExtra("title");
             it.removeExtra("body");
             it.removeExtra("message");
+            if (pushId > 0) {
+                // уведомление запомнено в очереди пришедших — покажем их списком при открытии
+                ui.postDelayed(this::showUnreadPushes, 500);
+                return;
+            }
+            if (body == null || body.trim().isEmpty()) return;
+            if (title == null || title.trim().isEmpty()) title = "HAMSTERd";
             showPushBanner(title, body);
         } catch (Throwable ignored) { }
+    }
+
+    /** Список пришедших, пока приложение было закрыто/в фоне, уведомлений — хронологически, старые сверху. */
+    private void showUnreadPushes() {
+        if (unreadDialogShowing || isFinishing() || isDestroyed()) return;
+        final java.util.List<Push.Item> list = Push.unseen(this);
+        if (list.isEmpty()) return;
+        unreadDialogShowing = true;
+        hidePushBanner();
+        try {
+            final float d = getResources().getDisplayMetrics().density;
+            android.widget.LinearLayout col = new android.widget.LinearLayout(this);
+            col.setOrientation(android.widget.LinearLayout.VERTICAL);
+            int padH = Math.round(18 * d), padV = Math.round(10 * d);
+            col.setPadding(padH, Math.round(4 * d), padH, padV);
+            for (int i = 0; i < list.size(); i++) {
+                Push.Item it = list.get(i);
+                if (i > 0) {
+                    android.view.View line = new android.view.View(this);
+                    line.setBackgroundColor(0xFF232B36);
+                    android.widget.LinearLayout.LayoutParams llp = new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(d)));
+                    llp.topMargin = Math.round(10 * d);
+                    llp.bottomMargin = Math.round(10 * d);
+                    col.addView(line, llp);
+                }
+                android.widget.TextView time = Ui.tv(this, Push.formatTime(it.t), 12f, Ui.ACCENT, true);
+                col.addView(time);
+                String t = it.title == null ? "" : it.title.trim();
+                if (!t.isEmpty() && !"HAMSTERd".equalsIgnoreCase(t) && !"HOMEd".equalsIgnoreCase(t)) {
+                    android.widget.TextView tt = Ui.tv(this, t, 15f, Ui.TEXT, true);
+                    android.widget.LinearLayout.LayoutParams tlp = new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    tlp.topMargin = Math.round(4 * d);
+                    col.addView(tt, tlp);
+                }
+                String b = it.body == null ? "" : it.body;
+                if (!b.trim().isEmpty() && !b.equals(t)) {
+                    android.widget.TextView tb = Ui.tv(this, b, 15f, Ui.TEXT, false);
+                    tb.setLineSpacing(Math.round(2 * d), 1f);
+                    android.widget.LinearLayout.LayoutParams blp = new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.topMargin = Math.round(3 * d);
+                    col.addView(tb, blp);
+                }
+            }
+            android.widget.ScrollView sv = new android.widget.ScrollView(this);
+            sv.setVerticalScrollBarEnabled(false);
+            sv.addView(col);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("Пришедшие уведомления (" + list.size() + ")")
+                    .setView(sv)
+                    .setPositiveButton("Прочитано", (dd, w) -> Push.clearUnseen(MainActivity.this))
+                    .setOnDismissListener(dd -> {
+                        unreadDialogShowing = false;
+                        Push.clearUnseen(MainActivity.this);
+                    })
+                    .show();
+        } catch (Throwable t) {
+            unreadDialogShowing = false;
+            android.util.Log.w("HOMEdPush", "unread list error", t);
+        }
     }
 
     private static String strExtra(android.content.Intent it, String key) {
@@ -165,8 +249,12 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
         return null;
     }
 
-    /** Плашка-карточка вверху экрана с заголовком/текстом и кнопкой «Прочитано». */
     public void showPushBanner(String title, String body) {
+        showPushBanner(title, body, null);
+    }
+
+    /** Плашка-карточка вверху экрана с заголовком/текстом (и картинкой, если есть) и кнопкой «Прочитано». */
+    public void showPushBanner(String title, String body, android.graphics.Bitmap bmp) {
         if (root == null) return;
         try {
             if (bannerView != null) root.removeView(bannerView);
@@ -179,7 +267,7 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
             int pad = Math.round(14 * d);
             card.setPadding(pad, pad, pad, pad);
 
-            android.widget.TextView hdr = Ui.tv(this, "HAMSTERd", 12f, Ui.ACCENT, true);
+            android.widget.TextView hdr = Ui.tv(this, "HAMSTERd · " + Push.formatTime(System.currentTimeMillis()), 12f, Ui.ACCENT, true);
             card.addView(hdr);
 
             if (title != null && !title.trim().isEmpty() && !"HAMSTERd".equalsIgnoreCase(title.trim()) && !"HOMEd".equalsIgnoreCase(title.trim())) {
@@ -194,6 +282,19 @@ public class MainActivity extends Activity implements HomedClient.Listener, Main
                 tlp.topMargin = Math.round(6 * d);
                 tvTitle.setLayoutParams(tlp);
                 card.addView(tvTitle);
+            }
+
+            if (bmp != null) {
+                android.widget.ImageView iv = new android.widget.ImageView(this);
+                iv.setImageBitmap(bmp);
+                iv.setAdjustViewBounds(true);
+                iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                android.widget.LinearLayout.LayoutParams ilp = new android.widget.LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ilp.topMargin = Math.round(8 * d);
+                ilp.bottomMargin = Math.round(4 * d);
+                iv.setLayoutParams(ilp);
+                card.addView(iv);
             }
 
             android.widget.TextView tvBody = new android.widget.TextView(this);

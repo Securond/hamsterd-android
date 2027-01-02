@@ -17,7 +17,8 @@ REPOS = [
 ]
 # Корень(и) зависимостей: group:artifact:version
 ROOTS = ["com.google.firebase:firebase-annotations:16.2.0", "com.google.firebase:firebase-messaging:23.4.1",
-         "androidx.viewpager2:viewpager2:1.0.0"]
+         "androidx.viewpager2:viewpager2:1.0.0",
+         "io.github.webrtc-sdk:android:125.6422.07"]
 # Исключаем то, что не нужно для FCM (аналитика/крашлитика не подключаются)
 EXCLUDE = {
     "com.google.firebase:firebase-analytics",
@@ -206,6 +207,14 @@ def main():
                 os.makedirs(mdir, exist_ok=True)
                 with open(os.path.join(mdir, r["a"] + ".xml"), "wb") as o:
                     o.write(z.read("AndroidManifest.xml"))
+            # нативные библиотеки (jni/<abi>/*.so) — в build/deps/jni/<abi>/
+            for n in names:
+                if n.startswith("jni/") and n.endswith(".so"):
+                    abi = n.split("/")[1]
+                    jdir = os.path.join(deps_dir, "jni", abi)
+                    os.makedirs(jdir, exist_ok=True)
+                    with open(os.path.join(jdir, os.path.basename(n)), "wb") as o:
+                        o.write(z.read(n))
     with open(os.path.join(ROOT, "deps.lock"), "w", encoding="utf-8") as f:
         f.write("\n".join(sorted(lock)) + "\n")
     print("Зависимостей: %d (лок: deps.lock)" % len(rows))

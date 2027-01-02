@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="ru.community.homed"
-    android:versionCode="78"
-    android:versionName="0.56">
+    android:versionCode="100"
+    android:versionName="1.0">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
 
@@ -19,6 +19,7 @@
         android:label="HAMSTERd"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true"
+        android:extractNativeLibs="true"
         android:hardwareAccelerated="true">
 
         <!-- Google Play Services / Firebase (объединено вручную из манифестов AAR) -->

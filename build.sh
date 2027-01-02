@@ -70,16 +70,21 @@ if [ "$SEP" = ";" ]; then CP="$(winpath "$PLAT_W")${SEP}${LIBS_W}\\\\*"; else CP
 "$JAVA" -Xmx1g -cp "$(winpath "$BT/lib/d8.jar")" com.android.tools.r8.D8 --release --min-api 23 \
   --lib "$(winpath "$PLAT_W")" --output build/dex $(find build/classes -name '*.class') build/deps/libs/*.jar
 
-# 7. Упаковать dex в APK
+# 7. Упаковать dex и нативные библиотеки (WebRTC) в APK
 python3 - <<'EOF'
 import glob, os, shutil, zipfile
 shutil.copy("build/base.apk", "build/withdex.apk")
 dexes = sorted(glob.glob("build/dex/*.dex"))
+abis = os.environ.get("WEBRTC_ABIS", "arm64-v8a x86_64").split()
 z = zipfile.ZipFile("build/withdex.apk", "a", zipfile.ZIP_DEFLATED)
 for d in dexes:
     z.write(d, os.path.basename(d))
+for abi in abis:
+    for so in sorted(glob.glob(os.path.join("build", "deps", "jni", abi, "*.so"))):
+        z.write(so, "lib/%s/%s" % (abi, os.path.basename(so)))
+        print("lib:", abi, os.path.basename(so), os.path.getsize(so))
 z.close()
-print("dex:", [os.path.basename(x) for x in dexes])
+print("dex:", [os.path.basename(x) for x in dexes], "abis:", abis)
 EOF
 
 if [ ! -f "$KS" ]; then

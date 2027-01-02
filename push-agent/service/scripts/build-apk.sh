@@ -7,7 +7,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NAME=homed-push
 PKGNAME=homed-service-push
-VERSION=1.0.1
+VERSION=1.0.2
 ARCH="${ARCH:-arm_cortex-a7_neon-vfpv4}"
 APK="${APK:-$HOME/owrt-imgb/stage/openwrt-imagebuilder-25.12.0-x86-64.Linux-x86_64/staging_dir/host/bin/apk}"
 HOSTBIN="$(dirname "$APK")"

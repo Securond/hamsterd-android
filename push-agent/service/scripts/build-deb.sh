@@ -7,7 +7,7 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NAME=homed-push
 PKGNAME=homed-service-push
-VERSION=1.0.1
+VERSION=1.0.2
 ARCH="${ARCH:?укажите ARCH=amd64|arm64|aarch64|armhf|riscv64}"
 TC="${TC:-$HOME/tc}"
 PKG="${PKGNAME}_${VERSION}_${ARCH}.deb"

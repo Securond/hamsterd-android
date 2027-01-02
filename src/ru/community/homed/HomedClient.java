@@ -35,6 +35,53 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
 
     public void setRecorderListener(RecorderListener l) { recorderListener = l; }
 
+    /** Ответы сервиса camera (топик camera: кадры getFrame — base64 JPEG по id запроса, SDP-ответы getStream). */
+    public interface CameraListener {
+        void onCameraMessage(JSONObject message);
+    }
+
+    private final java.util.List<CameraListener> cameraListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Назначить основной обработчик сообщений camera (заменяет прежние). */
+    public void setCameraListener(CameraListener l) {
+        cameraListeners.clear();
+        if (l != null) cameraListeners.add(l);
+    }
+
+    /** Добавить ещё один обработчик сообщений camera (несколько живых потоков/кадров одновременно). */
+    public void addCameraListener(CameraListener l) {
+        if (l != null && !cameraListeners.contains(l)) cameraListeners.add(l);
+    }
+
+    public void removeCameraListener(CameraListener l) {
+        if (l != null) cameraListeners.remove(l);
+    }
+
+    /** Запрос кадра камеры: command/camera {action:getFrame, id, device}; ответ придёт в топик camera. */
+    public void requestCameraFrame(String reqId, String deviceId, boolean subStream) {
+        try {
+            JSONObject m = new JSONObject();
+            m.put("action", "getFrame");
+            m.put("id", reqId);
+            m.put("device", deviceId);
+            if (subStream) m.put("subStream", true);
+            publish("command/camera", m);
+        } catch (Exception ignored) { }
+    }
+
+    /** Запрос WebRTC-потока камеры: command/camera {action:getStream, id, device, sdp}; ответ — в топик camera. */
+    public void cameraGetStream(String reqId, String deviceId, boolean subStream, String sdpOffer) {
+        try {
+            JSONObject m = new JSONObject();
+            m.put("action", "getStream");
+            m.put("id", reqId);
+            m.put("device", deviceId);
+            m.put("sdp", sdpOffer);
+            if (subStream) m.put("subStream", true);
+            publish("command/camera", m);
+        } catch (Exception ignored) { }
+    }
+
     /** Запрос данных рекордера для графика (время в миллисекундах). */
     public void requestRecorderData(String id, String endpoint, String property, long startMs, long endMs, boolean change) {
         try {
@@ -388,7 +435,8 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
         try {
             JSONObject j = new JSONObject(message);
             String topic = j.optString("topic", "");
-            if (!(topic.startsWith("fd/") || topic.startsWith("status/") || topic.startsWith("expose/") || topic.startsWith("service/")))
+            if (!(topic.startsWith("fd/") || topic.startsWith("status/") || topic.startsWith("expose/") || topic.startsWith("service/")
+                    || "camera".equals(topic)))
                 Log.d("HOMEd", "ws msg topic=" + topic + " len=" + message.length() + " head=" + message.substring(0, Math.min(120, message.length())));
             Object msg = j.opt("message");
             if ("logout".equals(topic)) {
@@ -420,6 +468,14 @@ public class HomedClient implements WsClient.Callback, Model.Delegate {
                 Log.d("HOMEd", "recorder resp id=" + (msg instanceof JSONObject ? ((JSONObject) msg).optString("id") : "?"));
                 RecorderListener rl = recorderListener;
                 if (rl != null && msg instanceof JSONObject) rl.onRecorderData((JSONObject) msg);
+                return;
+            }
+            if ("camera".equals(topic)) {
+                if (msg instanceof JSONObject) {
+                    for (CameraListener cl : cameraListeners) {
+                        try { cl.onCameraMessage((JSONObject) msg); } catch (Throwable t) { Log.d("HOMEd", "camera listener error: " + t); }
+                    }
+                }
                 return;
             }
             final String tt = topic;

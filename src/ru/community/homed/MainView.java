@@ -170,6 +170,8 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     private String updAutoKey = null;
     private String updRunId = "";
     private PushSetup pushSetup;
+    private CameraFeed cameraFeed;
+    private String buildingPageKey;   // ключ вкладки, чья страница сейчас строится (для гейта камер)
     private boolean automationEditorOpen = false;
     // обновление приложения с GitHub Releases
     private static final String GITHUB_REPO = "Securond/hamsterd-android";
@@ -329,6 +331,8 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         client.setRecorderListener(this);
+        cameraFeed = new CameraFeed(client);
+        client.setCameraListener(cameraFeed);
         pushSetup = new PushSetup(ctx, client, settings, () -> refresh(true));
 
         float density = getResources().getDisplayMetrics().density;
@@ -783,9 +787,11 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         String savedCfg = currentConfigKey;
         int savedType = currentTabType;
         boolean savedEdit = editMode;
+        String savedPageKey = buildingPageKey;
         content = target;
         if (!isCurrent) editMode = false;
         try {
+            buildingPageKey = t != null ? t.key : null;
             target.removeAllViews();
             boolean hasData = !client.model.services.isEmpty()
                     || (client.model.dashboards != null && client.model.dashboards.length() > 0);
@@ -805,6 +811,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         }
         content = savedContent;
         editMode = savedEdit;
+        buildingPageKey = savedPageKey;
         if (!isCurrent) {
             currentGrid = savedGrid;
             currentConfigKey = savedCfg;
@@ -1348,6 +1355,10 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                 for (Tile.ChartSeries cs : c.chartSeries) e.seriesNames.add(cs.title == null ? "" : cs.title);
             }
         }
+        if (c != null && c.cameraOnly) {
+            e.w = cols;
+            e.h = 2;
+        }
         if (c != null && c.deviceGroup) {
             int n = c.groupProps == null ? 0 : c.groupProps.size();
             e.h = groupHeightFor(n);
@@ -1453,6 +1464,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     // ------------------------------------------------------------------ dashboard tab
 
     private void buildDashboard(Tab t) {
+        buildingPageKey = t.key;
         currentConfigKey = "dash:" + t.title;
         List<Entry> defaults = entriesFromDashboard(t.dashboard);
         List<Entry> entries = loadEntries(currentConfigKey, defaults);
@@ -1468,6 +1480,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                 }
                 settings.saveGridVersion(currentConfigKey, 2);
             }
+            if (addMissingCameraEntries(entries, defaults)) changed = true;
             if (changed) saveEntries(currentConfigKey, entries);
         }
         currentGrid = entries;
@@ -1543,6 +1556,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             boolean overlay = "overlay".equals(chartMode);
             int rangeIdx = intervalIndex(b.optString("interval", "24h"));
             int chartH = "small".equals(b.optString("height", "normal")) ? 2 : 3;
+            String camSize = b.optString("camera", "full");
             JSONArray items = b.optJSONArray("items");
             if (items == null) continue;
             List<Tile.ChartSeries> pending = new ArrayList<>();
@@ -1551,6 +1565,20 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                 if (it == null) continue;
                 if (it.optBoolean("break", false)) {
                     flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
+                    continue;
+                }
+                String camId = it.has("camera") ? it.optString("camera", "") : "";
+                if (!camId.isEmpty()) {
+                    // камера (сервис camera): плитка с живым кадром; размер — от block.camera
+                    flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
+                    String camName = it.optString("name", "");
+                    Tile.Card cc = Tile.cameraCard(camId, camName.isEmpty() ? null : camName);
+                    Entry ce = entryOf(cc);
+                    ce.group = group;
+                    if ("large".equals(camSize)) { ce.w = Math.min(2, cols); ce.h = 2; }
+                    else if ("small".equals(camSize)) { ce.w = 1; ce.h = 1; }
+                    else { ce.w = cols; ce.h = 2; }
+                    out.add(ce);
                     continue;
                 }
                 String endpoint = it.optString("endpoint", "");
@@ -1602,6 +1630,31 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
             flushChartSeries(out, pending, overlay, rangeIdx, chartH, group);
         }
         return out;
+    }
+
+    /**
+     * В уже сохранённую раскладку дашборда добавляет плитки камер, которых там ещё нет
+     * (они появились в HOMEd позже, а раскладка сохранялась и раньше). Ставит в конец своей группы.
+     */
+    private boolean addMissingCameraEntries(List<Entry> entries, List<Entry> defaults) {
+        boolean changed = false;
+        for (Entry de : defaults) {
+            if (de.card == null || !de.card.cameraOnly) continue;
+            boolean has = false;
+            for (Entry e : entries) if (de.key.equals(e.key)) { has = true; break; }
+            if (has) continue;
+            String g = de.group == null ? "" : de.group;
+            int at = -1;
+            for (int i = 0; i < entries.size(); i++) {
+                Entry e = entries.get(i);
+                String eg = e.group == null ? "" : e.group;
+                if (eg.equals(g)) at = i;
+            }
+            if (at < 0) entries.add(de);
+            else entries.add(at + 1, de);
+            changed = true;
+        }
+        return changed;
     }
 
     /** Собирает накопленные серии блока в запись (одна серия — обычный график, несколько — мульти-график). */
@@ -1838,6 +1891,16 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         Collections.sort(svcs, (a, b) -> a.key.compareToIgnoreCase(b.key));
         for (Model.Service s : svcs) {
             for (Tile.Card c : allCards(s)) {
+                if (seen.add(c.key)) out.add(c);
+            }
+        }
+        // камеры (сервис camera) — плитки с живым кадром
+        Model.Service cam = client.model.services.get("camera");
+        if (cam != null) {
+            List<Model.Device> cams = new ArrayList<>(cam.devices.values());
+            Collections.sort(cams, (a, b) -> collator.compare(a.name, b.name));
+            for (Model.Device d : cams) {
+                Tile.Card c = Tile.cameraCard(d.id, d.name);
                 if (seen.add(c.key)) out.add(c);
             }
         }
@@ -2317,6 +2380,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
                 Tile.Card c = cand.get(i);
                 Entry e = entryOf(c);
                 if (c.chartOnly) { e.w = cols; e.h = 2; }
+                if (c.cameraOnly) { e.w = cols; e.h = 2; }
                 if (tabType == Tab.INSTANCE) e.group = Tile.kind(c) == Tile.KIND_SENSOR ? "Датчики" : "Управление";
                 else e.group = defaultGroup;
                 // при добавлении в инстанс держим порядок групп
@@ -2371,7 +2435,7 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         if (target == null) return;
         final int[] sel = {target.w, target.h};
         final boolean groupTile = target.card != null && target.card.deviceGroup;
-        final int maxH = groupTile ? 8 : ((target.card != null && target.card.chartOnly) ? 3 : 2);
+        final int maxH = groupTile ? 8 : ((target.card != null && (target.card.chartOnly || target.card.cameraOnly)) ? 3 : 2);
 
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -2516,6 +2580,150 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
 
     // ------------------------------------------------------------------ chart
 
+    // ------------------------------------------------------------------ camera
+
+    @Override
+    public void bindCameraTile(Tile.Card c, CameraView view) {
+        if (c == null || cameraFeed == null) return;
+        // плитка камеры: снимок раз в секунду и только когда её вкладка — текущая
+        // (в фоне и на соседних кадрах-кэше страниц кадры не запрашиваются)
+        final String pageKey = buildingPageKey;
+        CameraFeed.Gate gate = pageKey == null ? null : () -> pageKey.equals(currentTabKey);
+        cameraFeed.attach(view, c.cameraId, false, 1000, 2, gate);
+    }
+
+    @Override
+    public void openCamera(Tile.Card c) {
+        if (c == null || !c.cameraOnly || cameraFeed == null) return;
+        showCameraOverlay(c);
+    }
+
+    private CamRtc cameraRtc;
+    private Object cameraSession;
+    // полноэкранный режим просмотра камеры (без заголовка и системных панелей)
+    private boolean camImmersive = false;
+    private LinearLayout camCol, camTop;
+    private TextView camExitChip;
+
+    /** Остановить живой WebRTC-поток камеры (оверлей закрывается/меняется). */
+    private void stopCameraRtc() {
+        if (camImmersive) exitCamImmersive();
+        if (cameraRtc != null) {
+            cameraSession = null;
+            cameraRtc.stop();
+            cameraRtc = null;
+        }
+    }
+
+    /**
+     * Полноэкранный просмотр камеры: «‹ Назад», название и видео на весь экран.
+     * Живой поток WebRTC (сервис camera, getStream) → как пошло видео, снимки прячем;
+     * не получилось — остаёмся на снимках (getFrame) с пинч-зумом.
+     */
+    private void showCameraOverlay(final Tile.Card c) {
+        stopCameraRtc();
+        overlay.removeAllViews();
+        overlay.setVisibility(VISIBLE);
+        updatePagerInput();
+        if (cameraFeed != null) cameraFeed.setOverlayActive(true);
+
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12));
+        col.setBackgroundColor(0xFF000000);
+
+        LinearLayout top = new LinearLayout(ctx);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = Ui.tv(ctx, "‹ Назад", 15, Ui.ACCENT, true);
+        back.setPadding(0, Ui.dp(ctx, 6), Ui.dp(ctx, 14), Ui.dp(ctx, 6));
+        back.setOnClickListener(v -> closeChart());
+        top.addView(back);
+        TextView title = Ui.tv(ctx, Tile.title(c, client.model), 16, Ui.TEXT, true);
+        title.setMaxLines(2);
+        top.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // кнопка «развернуть на весь экран» (без заголовка и системных панелей)
+        TextView fsBtn = Ui.tv(ctx, "⛶", 18, Ui.ACCENT, true);
+        fsBtn.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 4), Ui.dp(ctx, 6), Ui.dp(ctx, 4));
+        fsBtn.setOnClickListener(v -> enterCamImmersive());
+        top.addView(fsBtn);
+        col.addView(top);
+        camCol = col;
+        camTop = top;
+
+        // контейнер: живое видео (WebRTC, TextureView) + снимки поверх как запасной вариант
+        FrameLayout holder = new FrameLayout(ctx);
+        holder.setBackgroundColor(0xFF000000);
+
+        final Object sess = new Object();
+        cameraSession = sess;
+        final CameraView cv = new CameraView(ctx);
+        cv.setFit(true);
+        cv.setStatus("подключение живого потока…");
+
+        // плавающая кнопка выхода из полноэкранного режима (поверх видео, справа сверху)
+        final TextView exitChip = Ui.tv(ctx, "⤡", 18, Ui.TEXT, true);
+        exitChip.setPadding(Ui.dp(ctx, 10), Ui.dp(ctx, 6), Ui.dp(ctx, 10), Ui.dp(ctx, 6));
+        exitChip.setBackground(Ui.bg(0x99000000, 12, ctx));
+        exitChip.setVisibility(GONE);
+        exitChip.setOnClickListener(v -> exitCamImmersive());
+        camExitChip = exitChip;
+
+        // зум/пан живого видео — слушатель ТОЛЬКО на контейнере (его координаты не масштабируются:
+        // если повесить на сам масштабируемый TextureView, ScaleGestureDetector ломается при увеличении)
+        final PinchZoom[] tvZoomRef = new PinchZoom[1];
+
+        // живое видео рисуется в TextureView (обычный слой окна — не пропадает, как SurfaceView)
+        final VideoTextureView tv = new VideoTextureView(ctx, () -> {
+            if (cameraSession != sess) return;
+            if (cv.getVisibility() != VISIBLE) return;
+            // пошло живое видео — прячем снимки; если их успели увеличить — переносим зум/сдвиг на видео
+            float z0 = cv.zoomValue(), px0 = cv.panX(), py0 = cv.panY();
+            cv.setVisibility(GONE);
+            cameraFeed.detach(cv);
+            if (z0 > 1.01f && tvZoomRef[0] != null) tvZoomRef[0].setState(z0, px0, py0);
+        });
+        final PinchZoom tvZoom = new PinchZoom(ctx, tv);
+        tvZoomRef[0] = tvZoom;
+        tv.setClickable(false);
+        tv.setLongClickable(false);
+        holder.setClickable(true);
+        holder.setOnTouchListener((v, ev) -> tvZoom.onTouchEvent(ev));
+        // вид видео — WRAP_CONTENT: свой размер он считает сам по пропорции кадра (вписан по центру)
+        holder.addView(tv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        holder.addView(cv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams xlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        xlp.topMargin = Ui.dp(ctx, 10);
+        xlp.rightMargin = Ui.dp(ctx, 10);
+        holder.addView(exitChip, xlp);
+
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        hlp.topMargin = Ui.dp(ctx, 8);
+        col.addView(holder, hlp);
+
+        // снимки в полном экране сразу НЕ качаем: сразу подключаем живой поток (заглушка — надпись);
+        // снимки включатся только как запасной вариант, если WebRTC не поднялся (onFailed)
+        final CamRtc rtc = new CamRtc(ctx, client, c.cameraId, false, tv, new CamRtc.Listener() {
+            @Override
+            public void onState(String s) {
+                if (cv.getVisibility() == VISIBLE) cv.setStatus(s);
+            }
+
+            @Override
+            public void onFailed(String err) {
+                if (cameraSession != sess) return;
+                android.util.Log.d("HOMEdRtc", "live failed: " + err + " → снимки");
+                cv.setVisibility(VISIBLE);
+                cv.setStatus("снимки: " + (err == null ? "live недоступен" : err));
+                cameraFeed.attach(cv, c.cameraId, false, 600, 1);
+            }
+        });
+        cameraRtc = rtc;
+        rtc.start();
+
+        overlay.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
     @Override
     public void openChart(Tile.Card c) {
         chartSeriesList = new ArrayList<>();
@@ -2541,9 +2749,11 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
     }
 
     private void showChartOverlay() {
+        stopCameraRtc();
         overlay.removeAllViews();
         overlay.setVisibility(VISIBLE);
         updatePagerInput();
+        if (cameraFeed != null) cameraFeed.setOverlayActive(false);
 
         LinearLayout col = new LinearLayout(ctx);
         col.setOrientation(LinearLayout.VERTICAL);
@@ -2948,13 +3158,66 @@ public class MainView extends FrameLayout implements HomedClient.RecorderListene
         chartSeriesLast = null;
         chartRecvCount = 0;
         chartRecvOk = 0;
+        stopCameraRtc();
+        camCol = null; camTop = null; camExitChip = null;
         overlay.removeAllViews();
         overlay.setVisibility(GONE);
         updatePagerInput();
+        if (cameraFeed != null) cameraFeed.setOverlayActive(false);
+    }
+
+    /** Полноэкранный режим камеры: без заголовка и системных панелей. */
+    private void enterCamImmersive() {
+        camImmersive = true;
+        if (camTop != null) camTop.setVisibility(GONE);
+        if (camCol != null) camCol.setPadding(0, 0, 0, 0);
+        if (camExitChip != null) camExitChip.setVisibility(VISIBLE);
+        setSystemBarsHidden(true);
+    }
+
+    private void exitCamImmersive() {
+        camImmersive = false;
+        if (camTop != null) camTop.setVisibility(VISIBLE);
+        if (camCol != null) camCol.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12), Ui.dp(ctx, 12));
+        if (camExitChip != null) camExitChip.setVisibility(GONE);
+        setSystemBarsHidden(false);
+    }
+
+    /** Скрыть/показать системные панели (статус-бар и навигацию) — immersive. */
+    private void setSystemBarsHidden(boolean hidden) {
+        try {
+            if (!(ctx instanceof android.app.Activity)) return;
+            android.view.Window w = ((android.app.Activity) ctx).getWindow();
+            if (w == null) return;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController ic = w.getInsetsController();
+                if (ic != null) {
+                    if (hidden) {
+                        ic.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                        ic.hide(android.view.WindowInsets.Type.systemBars());
+                    } else {
+                        ic.show(android.view.WindowInsets.Type.systemBars());
+                    }
+                }
+            } else {
+                android.view.View decor = w.getDecorView();
+                decor.setSystemUiVisibility(hidden
+                        ? (android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                           | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                           | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+                        : android.view.View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Приложение ушло в фон / вернулось (кадры камер не запрашивать в фоне). */
+    public void setAppActive(boolean active) {
+        if (cameraFeed != null) cameraFeed.setAppActive(active);
     }
 
     public boolean handleBack() {
         if (drawerOpen) { closeDrawer(); return true; }
+        if (camImmersive) { exitCamImmersive(); return true; }
         if (overlay.getVisibility() == VISIBLE) {
             if (automationEditorOpen) closeOverlay(); else closeChart();
             return true;

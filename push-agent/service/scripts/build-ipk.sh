@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TC="${TC:-$HOME/tc}"
 NAME=homed-push
 PKGNAME=homed-service-push
-VERSION=1.0.1
+VERSION=1.0.2
 ARCH="${ARCH:-arm_cortex-a7_neon-vfpv4}"
 PKG="${PKGNAME}_${VERSION}_${ARCH}.ipk"
 

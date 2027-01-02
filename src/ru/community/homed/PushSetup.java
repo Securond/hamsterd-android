@@ -27,7 +27,7 @@ public class PushSetup {
     public static final String ENROLL_URL = "https://push.bond-ma.ru/v1/enroll";
     public static final String AGENT_URL = "https://push.bond-ma.ru/agent/push_agent.py";
     public static final String IPK_BASE = "https://push.bond-ma.ru/agent/";
-    public static final String IPK_VERSION = "1.0.1";
+    public static final String IPK_VERSION = "1.0.2";
     /** Архитектуры opkg (OpenWrt), под которые есть пакет homed-service-push (case-шаблон для установщика). */
     public static final String IPK_ARCHS_CASE =
             "aarch64_generic|arm_cortex-a7_neon-vfpv4|arm_cortex-a9_neon|mips_24kc|mipsel_24kc";

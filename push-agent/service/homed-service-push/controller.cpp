@@ -217,12 +217,67 @@ void Controller::handleNotify(const QJsonObject &json)
         payload.insert("data", data);
     }
 
+    // Картинка к пушу: "image" — путь к локальному JPEG (например, из шаблона {{ camera | <id> }}
+    // homed-automation) или HTTP(S)-URL. Файл заливаем в релей, в data.image кладём публичный URL.
+    QString image = jsonString(json.value("image"));
+
+    if (!image.isEmpty() && (image.startsWith("http://") || image.startsWith("https://")))
+    {
+        QJsonObject data = payload.value("data").toObject();
+        data.insert("image", image.left(1024));
+        payload.insert("data", data);
+        sendNotify(payload);
+        return;
+    }
+
+    if (!image.isEmpty())
+    {
+        QFile file(image);
+
+        if (file.size() >= 100 && file.size() <= IMAGE_MAX_BYTES && file.open(QFile::ReadOnly))
+        {
+            QByteArray frame = file.readAll();
+            file.close();
+            QJsonObject payloadCopy = payload;
+            logInfo << "notify: uploading image" << image.left(120) << frame.size() << "bytes";
+            httpSend("/v1/image", frame, "image/jpeg", [this, payloadCopy](int code, const QString &text) mutable {
+                QJsonObject out = QJsonDocument::fromJson(text.toUtf8()).object();
+                QString url = out.value("url").toString();
+
+                if (code == 200 && !url.isEmpty())
+                {
+                    QJsonObject data = payloadCopy.value("data").toObject();
+                    data.insert("image", url.left(1024));
+                    payloadCopy.insert("data", data);
+                    logInfo << "image uploaded ->" << url.left(120);
+                }
+                else
+                    logWarning << "image upload failed ->" << code << text.left(120);
+
+                sendNotify(payloadCopy);
+            });
+            return;
+        }
+
+        logWarning << "notify: image file unavailable" << image.left(160);
+    }
+
+    sendNotify(payload);
+}
+
+void Controller::sendNotify(const QJsonObject &payload)
+{
     httpPost("/v1/notify", payload, [](int code, const QString &text) {
         logInfo << "notify ->" << code << text.left(160);
     });
 }
 
 void Controller::httpPost(const QString &path, const QJsonObject &body, const std::function <void (int, const QString &)> &callback, int attempt)
+{
+    httpSend(path, QJsonDocument(body).toJson(QJsonDocument::Compact), "application/json; charset=utf-8", callback, attempt);
+}
+
+void Controller::httpSend(const QString &path, const QByteArray &payload, const QString &contentType, const std::function <void (int, const QString &)> &callback, int attempt)
 {
     QProcess *process = new QProcess(this);
     QTemporaryFile *file = new QTemporaryFile(QDir::tempPath() + "/homed-push-XXXXXX", this);
@@ -236,7 +291,7 @@ void Controller::httpPost(const QString &path, const QJsonObject &body, const st
         return;
     }
 
-    file->write(QJsonDocument(body).toJson(QJsonDocument::Compact));
+    file->write(payload);
     file->flush();
 
     QString url = m_apiBase;
@@ -261,7 +316,7 @@ void Controller::httpPost(const QString &path, const QJsonObject &body, const st
 
     QByteArray config;
     config += QString("header = \"Authorization: Bearer %1\"\n").arg(curlEscape(m_key)).toUtf8();
-    config += "header = \"Content-Type: application/json; charset=utf-8\"\n";
+    config += QString("header = \"Content-Type: %1\"\n").arg(contentType);
     config += "user-agent = \"homed-push-agent/1.0\"\n";
 
     std::shared_ptr <bool> completed(new bool(false));
@@ -279,7 +334,7 @@ void Controller::httpPost(const QString &path, const QJsonObject &body, const st
         if (retry && attempt + 1 < PUSH_HTTP_ATTEMPTS)
         {
             QTimer::singleShot(1000 + attempt * 2000, this, [=]() {
-                httpPost(path, body, callback, attempt + 1);
+                httpSend(path, payload, contentType, callback, attempt + 1);
             });
             return;
         }
